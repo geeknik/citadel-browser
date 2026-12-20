@@ -301,6 +301,7 @@ pub struct CitadelRenderer {
     /// When present, the host paints THIS (never the raw DOM) — the zero-knowledge
     /// rendering path.
     pub(crate) edits: forms::Edits,
+    image_handles: HashMap<usize, iced::widget::image::Handle>,
     zkvm_content: Option<(uuid::Uuid, citadel_tabs::RenderedContent)>,
 }
 
@@ -337,6 +338,7 @@ impl CitadelRenderer {
             frame_batching_enabled: true,
             pending_widget_updates: Vec::new(),
             edits: forms::Edits::default(),
+            image_handles: HashMap::new(),
             zkvm_content: None,
         }
     }
@@ -351,6 +353,16 @@ impl CitadelRenderer {
         };
         self.edits = forms::Edits::default();
         links::prepare(&mut content);
+        // Hash pixels only on installation, never on each frame.
+        self.image_handles.clear();
+        for slot in content.images.drain(..) {
+            if let Some((width, height, pixels)) = slot.rgba {
+                self.image_handles.insert(
+                    slot.index,
+                    iced::widget::image::Handle::from_pixels(width, height, pixels),
+                );
+            }
+        }
         self.zkvm_content = Some((uuid::Uuid::new_v4(), content));
     }
 
@@ -372,6 +384,7 @@ impl CitadelRenderer {
     /// Drop any ZKVM display list (e.g. on navigation / new tab).
     pub fn clear_zkvm_content(&mut self) {
         self.edits = forms::Edits::default();
+        self.image_handles.clear();
         self.zkvm_content = None;
     }
 
@@ -392,6 +405,12 @@ impl CitadelRenderer {
                 col = col.push(Space::with_height(Length::Fixed(item.margin_top)));
             }
 
+            if let Some(handle) = self.image_handles.get(&index) {
+                col = col.push(
+                    iced::widget::image(handle.clone()).content_fit(iced::ContentFit::ScaleDown),
+                );
+                continue;
+            }
             if let Some(control) = item.control.as_deref() {
                 col = col.push(self.control_widget(index, control, &item.text));
                 continue;

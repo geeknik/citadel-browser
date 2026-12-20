@@ -149,6 +149,25 @@ impl std::fmt::Debug for HiddenField {
     }
 }
 
+pub const MAX_IMAGES: usize = 4;
+
+/// Sources are consumed by the host. Pixels never cross the DOM channel.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ImageSlot {
+    pub index: usize,
+    pub src: String,
+    #[serde(skip)]
+    pub rgba: Option<(u32, u32, Arc<[u8]>)>,
+}
+
+impl std::fmt::Debug for ImageSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImageSlot")
+            .field("index", &self.index)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Fully rendered, sanitized content ready for the host to paint.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RenderedContent {
@@ -158,6 +177,8 @@ pub struct RenderedContent {
     pub title: String,
     /// The flat, positioned display list (the render output).
     pub display_list: Vec<DisplayItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageSlot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden_fields: Vec<HiddenField>,
     /// Total canvas width in logical pixels (the viewport).
@@ -177,6 +198,7 @@ struct StyleCtx<'a> {
     sheet: &'a CitadelStylesheet,
     form: Option<(usize, &'a str, bool)>,
     controls: &'a std::cell::Cell<usize>,
+    images: Option<&'a std::cell::RefCell<Vec<ImageSlot>>>,
     hidden: &'a std::cell::RefCell<Vec<HiddenField>>,
     invalid_form: &'a std::cell::Cell<bool>,
     /// Viewport width / height in px, for resolving vw/vh/percent lengths.
@@ -395,6 +417,7 @@ fn render_prepared(
                 url: request.url.clone(),
                 title: String::new(),
                 display_list: Vec::new(),
+                images: Vec::new(),
                 hidden_fields: Vec::new(),
                 width: vw,
                 height: 0.0,
@@ -412,12 +435,15 @@ fn render_prepared(
         }
     };
 
+    let images = std::cell::RefCell::new(Vec::new());
+    let restricted = styles.restricted;
     let sheet = styles.cascade(external);
     let hidden = std::cell::RefCell::new(Vec::new());
     let ctx = StyleCtx {
         sheet: &sheet,
         form: None,
         controls: &std::cell::Cell::new(0),
+        images: (!restricted).then_some(&images),
         hidden: &hidden,
         invalid_form: &std::cell::Cell::new(false),
         vw,
@@ -460,6 +486,7 @@ fn render_prepared(
         url: request.url.clone(),
         title: dom.get_title(),
         display_list: items,
+        images: images.into_inner(),
         hidden_fields: hidden.into_inner(),
         width: vw,
         height,
@@ -1204,6 +1231,36 @@ fn collect_blocks(
                 return;
             }
 
+            if tag == "img" {
+                let mut alt: String = el
+                    .get_attribute("alt")
+                    .unwrap_or_default()
+                    .chars()
+                    .take(256)
+                    .collect();
+                if let Some(images) = ctx.images {
+                    let mut slots = images.borrow_mut();
+                    if slots.len() < MAX_IMAGES {
+                        if let Some(src) = el
+                            .get_attribute("src")
+                            .filter(|s| !s.trim().is_empty() && s.len() <= MAX_LINK_BYTES)
+                        {
+                            slots.push(ImageSlot {
+                                index: out.len(),
+                                src,
+                                rgba: None,
+                            });
+                            if alt.trim().is_empty() {
+                                alt = "[Image]".into();
+                            }
+                        }
+                    }
+                }
+                let style = resolve_block_style(ctx, "p", &[], None, inherited_bold);
+                flush_inline(&mut alt, out, &style);
+                return;
+            }
+
             if tag == "input"
                 && el
                     .get_attribute("type")
@@ -1391,6 +1448,23 @@ mod stylesheet_tests {
             html: html.into(),
             viewport_width: 800.,
             enable_scripts: false,
+        }
+    }
+
+    #[test]
+    fn bounded_images_preserve_alt_and_respect_policy() {
+        let img = r#"<img src="/photo.png" alt="Photo">"#;
+        let result = render_in_isolation(&page(&format!("<p>Before</p>{}", img.repeat(6))));
+        assert_eq!(result.images.len(), MAX_IMAGES);
+        assert_eq!(result.images[0].src, "/photo.png");
+        assert_eq!(result.display_list[result.images[0].index].text, "Photo");
+        for restriction in [
+            r#"<base href="/">"#,
+            r#"<meta http-equiv="Content-Security-Policy">"#,
+        ] {
+            let result = render_in_isolation(&page(&format!("{restriction}{img}")));
+            assert!(result.images.is_empty());
+            assert_eq!(result.display_list[0].text, "Photo");
         }
     }
 

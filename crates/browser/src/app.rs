@@ -22,6 +22,107 @@ use citadel_security::{
 };
 use citadel_tabs::{PageContent, SendSafeTabManager as TabManager, TabType};
 
+#[cfg(target_os = "linux")]
+pub(crate) const IMAGE_EDGE: u32 = 1024;
+
+#[cfg(target_os = "linux")]
+pub(crate) fn pixel_bytes(w: u32, h: u32) -> Option<usize> {
+    if !(1..=IMAGE_EDGE).contains(&w) || !(1..=IMAGE_EDGE).contains(&h) {
+        return None;
+    }
+    Some((w * h * 4) as usize)
+}
+
+#[cfg(target_os = "linux")]
+async fn isolated_image(document: &Url, src: &str) -> Option<(u32, u32, Arc<[u8]>)> {
+    use std::process::Stdio;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Bound simultaneous network and decoder work across all tabs.
+    static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let _permit = WORKERS.acquire().await.ok()?;
+    let body = citadel_networking::http::fetch_image(document, src).await?;
+    let mut child = tokio::process::Command::new("/usr/bin/bwrap")
+        .env_clear()
+        .args([
+            "--unshare-all",
+            "--die-with-parent",
+            "--new-session",
+            "--cap-drop",
+            "ALL",
+            "--ro-bind",
+            "/lib64",
+            "/lib64",
+            "--ro-bind",
+            "/lib",
+            "/lib",
+            "--ro-bind",
+            "/usr/bin/prlimit",
+            "/limit",
+            "--ro-bind",
+        ])
+        .arg(std::env::current_exe().ok()?)
+        .args([
+            "/decoder",
+            "/limit",
+            "--as=268435456",
+            "--cpu=2",
+            "--core=0",
+            "/decoder",
+            "--decode-image",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    child.stdin.take()?.write_all(&body).await.ok()?;
+    // Treat worker output as untrusted. Never collect unbounded stdout.
+    let mut out = child.stdout.take()?;
+    let w = out.read_u32_le().await.ok()?;
+    let h = out.read_u32_le().await.ok()?;
+    let len = pixel_bytes(w, h)?;
+    let mut pixels = vec![0; len];
+    out.read_exact(&mut pixels).await.ok()?;
+    if out.read(&mut [0]).await.ok()? != 0 || !child.wait().await.ok()?.success() {
+        return None;
+    }
+    Some((w, h, pixels.into()))
+}
+
+#[cfg(target_os = "linux")]
+async fn load_images(content: &mut citadel_tabs::RenderedContent) {
+    use citadel_tabs::zkvm_renderer::MAX_IMAGES;
+    let Ok(document) = Url::parse(&content.url) else {
+        return;
+    };
+    if content.images.len() > MAX_IMAGES {
+        return;
+    }
+    let mut pending = tokio::task::JoinSet::new();
+    for (i, slot) in content.images.iter().enumerate() {
+        if slot.index >= content.display_list.len()
+            || content.images[..i].iter().any(|prev| prev.src == slot.src)
+        {
+            continue;
+        }
+        let (document, src) = (document.clone(), slot.src.clone());
+        pending.spawn(async move { (i, isolated_image(&document, &src).await) });
+    }
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+    while let Ok(Some(result)) = tokio::time::timeout_at(deadline, pending.join_next()).await {
+        if let Ok((i, Some(image))) = result {
+            let src = content.images[i].src.clone();
+            for slot in &mut content.images {
+                if slot.src == src {
+                    slot.rgba = Some(image.clone());
+                }
+            }
+        }
+    }
+}
+
 /// Main Citadel Browser application
 pub struct CitadelBrowser {
     /// Async runtime for network operations
@@ -1414,7 +1515,7 @@ impl CitadelBrowser {
         url: String,
         raw_html: String,
         viewport_width: f32,
-        allow_styles: bool,
+        allow_resources: bool,
     ) -> (uuid::Uuid, Option<citadel_tabs::RenderedContent>) {
         use citadel_zkvm::{Channel, ChannelMessage};
 
@@ -1450,7 +1551,7 @@ impl CitadelBrowser {
 
         if let Err(e) = host_side
             .send(ChannelMessage::Control {
-                command: if allow_styles {
+                command: if allow_resources {
                     "render_with_styles"
                 } else {
                     "render_page"
@@ -1467,7 +1568,7 @@ impl CitadelBrowser {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
         let mut reply = tokio::time::timeout_at(deadline, host_side.receive()).await;
         if let Ok(Ok(ChannelMessage::Control { command, params })) = &reply {
-            if allow_styles && command == "stylesheet_requests" {
+            if allow_resources && command == "stylesheet_requests" {
                 let Some(data) = Self::fetch_styles(&request.url, params).await else {
                     return (tab_id, None);
                 };
@@ -1489,9 +1590,17 @@ impl CitadelBrowser {
                 if command == "rendered_content" =>
             {
                 match serde_json::from_str::<citadel_tabs::RenderedContent>(&params) {
-                    Ok(content)
+                    Ok(mut content)
                         if content.url == request.url && content.security_metadata.sanitized =>
                     {
+                        #[cfg(target_os = "linux")]
+                        if allow_resources {
+                            load_images(&mut content).await;
+                        }
+                        content.images.retain_mut(|slot| {
+                            slot.src = String::new();
+                            slot.rgba.is_some()
+                        });
                         (tab_id, Some(content))
                     }
                     Ok(_) => {
@@ -1913,6 +2022,15 @@ mod tab_tests;
 #[cfg(test)]
 mod tests {
     use super::{CitadelBrowser, TabHistory};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_dimensions_are_bounded_before_allocation() {
+        assert_eq!(super::pixel_bytes(1024, 1024), Some(4194304));
+        for (w, h) in [(0, 1), (1, 0), (1025, 1), (1, 1025), (u32::MAX, u32::MAX)] {
+            assert_eq!(super::pixel_bytes(w, h), None);
+        }
+    }
 
     #[tokio::test]
     async fn blocked_styles_do_not_prevent_inline_rendering() {

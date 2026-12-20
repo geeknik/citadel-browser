@@ -272,19 +272,50 @@ enum Fetch<'a> {
     Page,
     Post(&'a str),
     Style,
+    Image,
 }
+
+pub const MAX_IMAGE_BYTES: u64 = 1024 * 1024;
 
 const MAX_STYLE_BYTES: u64 = 256 * 1024;
 
 /// The host authorizes each isolated link against the final document origin.
 /// Do not follow redirects, attach cookies or accept response cookies.
 pub async fn fetch_stylesheet(document: &Url, href: &str) -> Option<String> {
-    let url = stylesheet_url(document, href)?;
+    let url = resource_url(document, href)?;
     let response = request_once(&url, &[], Fetch::Style, &()).await.ok()?;
     stylesheet_text(response)
 }
 
-fn stylesheet_url(document: &Url, href: &str) -> Option<Url> {
+/// Anonymous, single-hop image request. Only the isolated worker decodes the body.
+pub async fn fetch_image(document: &Url, src: &str) -> Option<Vec<u8>> {
+    let url = resource_url(document, src)?;
+    image_body(request_once(&url, &[], Fetch::Image, &()).await.ok()?)
+}
+
+fn image_body(response: HttpResponse) -> Option<Vec<u8>> {
+    let mut types = response
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("content-type"));
+    let mime = types.next()?.1.to_ascii_lowercase();
+    let bytes = &response.body;
+    let valid = match mime.as_str() {
+        "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "image/jpeg" => bytes.starts_with(b"\xff\xd8\xff"),
+        "image/webp" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
+        _ => false,
+    };
+    (response.status == 200
+        && valid
+        && types.next().is_none()
+        && !response.headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("content-encoding") && !v.eq_ignore_ascii_case("identity")
+        }))
+    .then_some(response.body)
+}
+
+fn resource_url(document: &Url, href: &str) -> Option<Url> {
     if document.scheme() != "https"
         || !document.username().is_empty()
         || document.password().is_some()
@@ -377,10 +408,10 @@ fn build_request(
     request.push_str(USER_AGENT);
     request.push_str("\r\n");
     request.push_str("Accept: ");
-    request.push_str(if matches!(fetch, Fetch::Style) {
-        "text/css,*/*;q=0.1"
-    } else {
-        ACCEPT
+    request.push_str(match fetch {
+        Fetch::Style => "text/css,*/*;q=0.1",
+        Fetch::Image => "image/png,image/jpeg,image/webp",
+        _ => ACCEPT,
     });
     request.push_str("\r\n");
     if let Fetch::Post(body) = fetch {
@@ -392,7 +423,11 @@ fn build_request(
     } else if matches!(fetch, Fetch::Page) {
         request.push_str("Sec-Fetch-Site: none\r\n");
     }
-    if matches!(fetch, Fetch::Style) {
+    if matches!(fetch, Fetch::Image) {
+        request.push_str(
+            "Sec-Fetch-Site: same-origin\r\nSec-Fetch-Mode: no-cors\r\nSec-Fetch-Dest: image\r\n",
+        );
+    } else if matches!(fetch, Fetch::Style) {
         request.push_str(
             "Sec-Fetch-Site: same-origin\r\nSec-Fetch-Mode: no-cors\r\nSec-Fetch-Dest: style\r\n",
         );
@@ -402,7 +437,11 @@ fn build_request(
         request.push_str("Sec-Fetch-Dest: document\r\n");
     }
     request.push_str("Accept-Encoding: ");
-    request.push_str(ACCEPT_ENCODING);
+    request.push_str(if matches!(fetch, Fetch::Image) {
+        "identity"
+    } else {
+        ACCEPT_ENCODING
+    });
     request.push_str("\r\n");
     request.push_str("Accept-Language: ");
     request.push_str(ACCEPT_LANGUAGE);
@@ -463,12 +502,12 @@ async fn request_once(
 
     let authority = &url[url::Position::BeforeHost..url::Position::AfterPort];
 
-    let limit = if matches!(fetch, Fetch::Style) {
-        MAX_STYLE_BYTES
-    } else {
-        MAX_RESPONSE_BYTES
+    let limit = match fetch {
+        Fetch::Image => MAX_IMAGE_BYTES,
+        Fetch::Style => MAX_STYLE_BYTES,
+        _ => MAX_RESPONSE_BYTES,
     };
-    let wire_limit = if matches!(fetch, Fetch::Style) {
+    let wire_limit = if matches!(fetch, Fetch::Style | Fetch::Image) {
         limit + 65536
     } else {
         limit
@@ -567,7 +606,7 @@ fn parse_response_limited(
     }
 
     let raw_body = raw.get(body_start..).unwrap_or(&[]);
-    if limit == MAX_STYLE_BYTES {
+    if matches!(limit, MAX_STYLE_BYTES | MAX_IMAGE_BYTES) {
         let mut lengths = headers
             .iter()
             .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"));
@@ -583,7 +622,7 @@ fn parse_response_limited(
             || length.is_some_and(|(_, v)| v.parse::<usize>().ok() != Some(raw_body.len()))
         {
             return Err(NetworkError::ResourceError(
-                "invalid stylesheet framing".into(),
+                "invalid subresource framing".into(),
             ));
         }
     }
@@ -725,7 +764,7 @@ mod tests {
     fn styles_require_same_origin_https_and_no_credentials() {
         let base = Url::parse("https://example.org/docs/page").unwrap();
         assert_eq!(
-            stylesheet_url(&base, "../a.css?v=1#part").unwrap().as_str(),
+            resource_url(&base, "../a.css?v=1#part").unwrap().as_str(),
             "https://example.org/a.css?v=1"
         );
         for href in [
@@ -740,7 +779,7 @@ mod tests {
             "/a\\b",
             &"a".repeat(8193),
         ] {
-            assert!(stylesheet_url(&base, href).is_none());
+            assert!(resource_url(&base, href).is_none());
         }
         let req = build_request("/a.css", "example.org", &[], Fetch::Style, None);
         assert!(req.contains("Sec-Fetch-Dest: style\r\n"));
@@ -748,6 +787,37 @@ mod tests {
         for key in ["Cookie:", "Referer:", "Origin:", "Sec-Fetch-User:"] {
             assert!(!req.contains(key));
         }
+    }
+
+    #[test]
+    fn image_headers_and_body_must_agree() {
+        let request = build_request("/i", "example.org", &[], Fetch::Image, None);
+        assert!(request.contains("Sec-Fetch-Dest: image\r\n"));
+        assert!(request.contains("Accept-Encoding: identity\r\n"));
+        assert!(!request.contains("Cookie:"));
+        let accept = |head: &str, body: &[u8]| {
+            let mut raw = format!("HTTP/1.1 {head}\r\n\r\n").into_bytes();
+            raw.extend_from_slice(body);
+            parse_response_limited(&raw, "https://example.org/i", MAX_IMAGE_BYTES)
+                .ok()
+                .and_then(image_body)
+        };
+        let jpeg = b"\xff\xd8\xff";
+        assert!(accept("200 OK\r\nContent-Type: image/jpeg", jpeg).is_some());
+        for head in [
+            "302 Found\r\nContent-Type: image/jpeg",
+            "200 OK\r\nContent-Type: image/png",
+            "200 OK\r\nContent-Type: image/jpeg\r\nContent-Type: image/jpeg",
+            "200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: 5",
+        ] {
+            assert!(accept(head, jpeg).is_none());
+        }
+        let mut body = jpeg.to_vec();
+        body.resize(MAX_IMAGE_BYTES as usize, 0);
+        let head = "200 OK\r\nContent-Type: image/jpeg";
+        assert!(accept(head, &body).is_some());
+        body.push(0);
+        assert!(accept(head, &body).is_none());
     }
 
     #[test]
