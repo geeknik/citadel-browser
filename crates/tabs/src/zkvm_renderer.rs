@@ -276,11 +276,36 @@ impl ZkVmRenderer {
         Ok(())
     }
 
+    async fn request_styles(&self, links: &[String]) -> Option<Vec<Option<String>>> {
+        let mut channel = self.channel.write().await;
+        channel
+            .send(ChannelMessage::Control {
+                command: "stylesheet_requests".into(),
+                params: serde_json::to_string(links).ok()?,
+            })
+            .await
+            .ok()?;
+        let ChannelMessage::Control { command, params } =
+            tokio::time::timeout(std::time::Duration::from_secs(5), channel.receive())
+                .await
+                .ok()?
+                .ok()?
+        else {
+            return None;
+        };
+        if command != "stylesheet_data" || params.len() > 6 * MAX_SHEETS * MAX_SHEET_BYTES + 32 {
+            return None;
+        }
+        let sheets: Vec<Option<String>> = serde_json::from_str(&params).ok()?;
+        (sheets.len() == links.len() && sheets.iter().flatten().all(|s| s.len() <= MAX_SHEET_BYTES))
+            .then_some(sheets)
+    }
+
     /// Handle incoming messages in the isolated environment.
     async fn handle_message(&self, message: ChannelMessage) -> TabResult<()> {
         match message {
             ChannelMessage::Control { command, params } => match command.as_str() {
-                "render_page" => {
+                "render_page" | "render_with_styles" => {
                     let request: RenderRequest = serde_json::from_str(&params).map_err(|e| {
                         TabError::InvalidOperation(format!(
                             "ZKVM render request parse failed: {}",
@@ -288,7 +313,13 @@ impl ZkVmRenderer {
                         ))
                     })?;
                     log::info!("Rendering {} bytes in isolation", request.html.len());
-                    let rendered = render_in_isolation(&request);
+                    let (dom, styles) = prepare_page(&request);
+                    let external = if command == "render_with_styles" && !styles.links.is_empty() {
+                        self.request_styles(&styles.links).await.unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let rendered = render_prepared(&request, dom, styles, external);
                     log::info!(
                         "✅ ZKVM: produced {} display items, {} elements blocked",
                         rendered.display_list.len(),
@@ -327,13 +358,36 @@ impl ZkVmRenderer {
 /// request opts in, the page's scripts additionally run through the privacy cage
 /// here inside the boundary; only execution *counts* (not script content) leave.
 pub fn render_in_isolation(request: &RenderRequest) -> RenderedContent {
-    // Parse the untrusted bytes inside the boundary with a bounded-depth context.
-    let security_context = Arc::new(ParserSecurityContext::new(15));
+    let (dom, styles) = prepare_page(request);
+    render_prepared(request, dom, styles, Vec::new())
+}
+
+type ParsedDom = Result<citadel_parser::Dom, citadel_parser::ParserError>;
+
+fn prepare_page(request: &RenderRequest) -> (ParsedDom, PageStyles) {
+    let dom = parse_for_display(&request.html, Arc::new(ParserSecurityContext::new(15)));
+    let mut styles = PageStyles::default();
+    if let Ok(dom) = &dom {
+        styles.collect(&dom.root());
+        // Fail closed until base URL and CSP policy evaluation are supported.
+        if styles.restricted {
+            styles.links.clear();
+        }
+    }
+    (dom, styles)
+}
+
+fn render_prepared(
+    request: &RenderRequest,
+    dom: ParsedDom,
+    styles: PageStyles,
+    external: Vec<Option<String>>,
+) -> RenderedContent {
     let vw = request.viewport_width.max(120.0);
     let vh = vw * 0.75; // No explicit viewport height crosses the boundary; approximate.
     let mut blocked: usize = 0;
 
-    let dom = match parse_for_display(&request.html, security_context.clone()) {
+    let dom = match dom {
         Ok(dom) => dom,
         Err(e) => {
             log::error!("🚨 ZKVM: HTML parse failed (failing closed): {}", e);
@@ -358,13 +412,7 @@ pub fn render_in_isolation(request: &RenderRequest) -> RenderedContent {
         }
     };
 
-    // Parse the page's own <style> CSS inside the boundary and cascade it.
-    let mut css = String::new();
-    extract_css(&dom.root(), &mut css);
-    let sheet = parse_css(&css, security_context.clone()).unwrap_or_else(|_| CitadelStylesheet {
-        rules: Vec::new(),
-        security_context,
-    });
+    let sheet = styles.cascade(external);
     let hidden = std::cell::RefCell::new(Vec::new());
     let ctx = StyleCtx {
         sheet: &sheet,
@@ -604,28 +652,112 @@ fn resolve_content_width(body: &citadel_parser::ComputedStyle, vw: f32, vh: f32)
     candidate.clamp(200.0, vw)
 }
 
-/// Collect the text of every `<style>` element into `out` (parsed as page CSS).
-fn extract_css(handle: &NodeHandle, out: &mut String) {
-    let Ok(node) = handle.read() else { return };
-    match &node.data {
-        NodeData::Element(el) => {
-            if el.local_name().eq_ignore_ascii_case("style") {
-                let mut text = String::new();
-                collect_raw_text(&node.children, &mut text);
-                out.push_str(&text);
-                out.push('\n');
+pub const MAX_SHEETS: usize = 4;
+const MAX_SHEET_BYTES: usize = 256 * 1024;
+
+#[derive(Default)]
+struct PageStyles {
+    links: Vec<String>,
+    // Each None consumes one external response, including failed fetches.
+    sources: Vec<Option<String>>,
+    inline_bytes: usize,
+    restricted: bool,
+}
+
+impl PageStyles {
+    fn collect(&mut self, handle: &NodeHandle) {
+        let Ok(node) = handle.read() else {
+            self.restricted = true;
+            return;
+        };
+        if let NodeData::Element(el) = &node.data {
+            let tag = el.local_name();
+            if matches!(
+                tag,
+                "template" | "script" | "svg" | "math" | "noscript" | "iframe"
+            ) {
                 return;
             }
-            for child in node.children() {
-                extract_css(child, out);
+            if (tag == "meta"
+                && el
+                    .get_attribute("http-equiv")
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("content-security-policy")))
+                || (tag == "base" && el.has_attribute("href"))
+            {
+                self.restricted = true;
+            }
+            if matches!(tag, "style" | "link") {
+                if el.has_attribute("disabled")
+                    || el.get_attribute("media").is_some_and(|m| {
+                        !["", "screen", "all"]
+                            .iter()
+                            .any(|v| m.trim().eq_ignore_ascii_case(v))
+                    })
+                    || el.get_attribute("type").is_some_and(|t| {
+                        !t.trim().is_empty() && !t.trim().eq_ignore_ascii_case("text/css")
+                    })
+                {
+                    return;
+                }
+                if tag == "style" {
+                    let mut css = String::new();
+                    collect_raw_text(&node.children, &mut css);
+                    self.inline_bytes += css.len();
+                    if self.inline_bytes <= 1024 * 1024 && self.sources.len() < 256 {
+                        self.sources.push(Some(css));
+                    }
+                } else if self.links.len() < MAX_SHEETS
+                    && el
+                        .get_attribute("rel")
+                        .is_some_and(|r| r.trim().eq_ignore_ascii_case("stylesheet"))
+                    && !el.has_attribute("integrity")
+                    && !el.has_attribute("crossorigin")
+                    && !el.has_attribute("title")
+                {
+                    if let Some(href) = el.get_attribute("href").filter(|s| {
+                        !s.trim().is_empty()
+                            && s.len() <= MAX_LINK_BYTES
+                            && !s.chars().any(char::is_control)
+                    }) {
+                        self.links.push(href);
+                        self.sources.push(None);
+                    }
+                }
+                return;
             }
         }
-        NodeData::Document => {
-            for child in node.children() {
-                extract_css(child, out);
+        for child in node.children() {
+            self.collect(child);
+        }
+    }
+
+    fn cascade(self, external: Vec<Option<String>>) -> CitadelStylesheet {
+        let security_context = Arc::new(ParserSecurityContext::new(15));
+        let mut rules = Vec::new();
+        let mut remaining = 1024;
+        let mut fetched = external.into_iter();
+        for source in self.sources {
+            let linked = source.is_none();
+            let Some(css) = source.or_else(|| fetched.next().flatten()) else {
+                continue;
+            };
+            // Parse independently so a rejected sheet cannot swallow adjacent rules.
+            if let Ok(sheet) =
+                parse_css(css.trim_start_matches('\u{feff}'), security_context.clone())
+            {
+                if linked {
+                    if sheet.rules.len() > remaining {
+                        continue;
+                    }
+                    remaining -= sheet.rules.len();
+                }
+                rules.extend(sheet.rules);
             }
         }
-        _ => {}
+        CitadelStylesheet {
+            rules,
+            security_context,
+        }
     }
 }
 
@@ -1247,4 +1379,92 @@ fn layout_blocks(items: &mut [DisplayItem], content_width: f32) -> (f32, f32) {
 pub async fn spawn_zkvm_renderer(channel: Channel) -> TabResult<()> {
     let renderer = ZkVmRenderer::new(channel);
     renderer.run().await
+}
+
+#[cfg(test)]
+mod stylesheet_tests {
+    use super::*;
+
+    fn page(html: &str) -> RenderRequest {
+        RenderRequest {
+            url: "https://example.org/page".into(),
+            html: html.into(),
+            viewport_width: 800.,
+            enable_scripts: false,
+        }
+    }
+
+    #[test]
+    fn discovery_respects_policy_and_sheet_limits() {
+        let link = r#"<link rel="stylesheet" href="a.css">"#;
+        for restriction in [
+            r#"<base href="/assets/">"#,
+            r#"<meta http-equiv="Content-Security-Policy" content="style-src 'none'">"#,
+        ] {
+            assert!(prepare_page(&page(&format!("{link}{restriction}")))
+                .1
+                .links
+                .is_empty());
+        }
+        let ignored = r#"<link rel="alternate stylesheet" href="a">
+            <link rel="stylesheet" disabled href="b">
+            <link rel="stylesheet" integrity="unsupported" href="c">
+            <link rel="stylesheet" media="print" href="d">
+            <link rel="stylesheet" crossorigin href="e">
+            <link rel="preload" href="f">"#;
+        assert!(prepare_page(&page(ignored)).1.links.is_empty());
+        assert_eq!(
+            prepare_page(&page(&link.repeat(9))).1.links.len(),
+            MAX_SHEETS
+        );
+    }
+
+    #[tokio::test]
+    async fn encrypted_stylesheet_exchange_preserves_source_order_and_fallback() {
+        let request = page(
+            r#"<style>body { background-color: #abcdef; }</style>
+            <link rel="Stylesheet" media="screen" href="first.css">
+            <link rel="stylesheet" href="missing.css">
+            <link rel="stylesheet" href="rejected.css">
+            <style>p { color: #112233; }</style><p>Example</p>"#,
+        );
+        assert_eq!(render_in_isolation(&request).background, [171, 205, 239]);
+        let (mut host, vm) = Channel::new().unwrap();
+        let task = tokio::spawn(spawn_zkvm_renderer(vm));
+        host.send(ChannelMessage::Control {
+            command: "render_with_styles".into(),
+            params: serde_json::to_string(&request).unwrap(),
+        })
+        .await
+        .unwrap();
+        let ChannelMessage::Control { command, params } = host.receive().await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(command, "stylesheet_requests");
+        assert_eq!(
+            serde_json::from_str::<Vec<String>>(&params).unwrap(),
+            ["first.css", "missing.css", "rejected.css"]
+        );
+        let sheets = [
+            Some("body { background-color: #334455; } p { color: #ff0000; font-size: 21px; }"),
+            None,
+            Some("@import 'bad'; body { background-color: #111111; }"),
+        ];
+        host.send(ChannelMessage::Control {
+            command: "stylesheet_data".into(),
+            params: serde_json::to_string(&sheets).unwrap(),
+        })
+        .await
+        .unwrap();
+        let ChannelMessage::Control { command, params } = host.receive().await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(command, "rendered_content");
+        let rendered: RenderedContent = serde_json::from_str(&params).unwrap();
+        assert_eq!(rendered.background, [51, 68, 85]);
+        assert_eq!(rendered.display_list[0].color, [17, 34, 51]);
+        assert_eq!(rendered.display_list[0].font_size, 21.);
+        drop(host);
+        task.await.unwrap().unwrap();
+    }
 }

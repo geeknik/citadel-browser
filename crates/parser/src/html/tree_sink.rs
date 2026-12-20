@@ -157,54 +157,71 @@ impl TreeSink for HtmlTreeSink {
 
         // For parsing compatibility, create ALL elements but apply security filtering to content
         // This prevents html5ever parsing errors while maintaining security
-        let safe_attrs =
-            if self.display_forms && matches!(tag_name, "form" | "input" | "button" | "fieldset") {
-                // Keep method and type even when unsupported so they cannot silently
-                // become GET or ordinary text. Never retain password defaults.
-                let sensitive = attrs.iter().any(|a| {
-                    a.name.local.as_ref() == "type" && a.value.eq_ignore_ascii_case("password")
-                });
-                attrs
-                    .into_iter()
-                    .filter(|attr| {
-                        let key = attr.name.local.as_ref();
-                        if !attr.name.ns.is_empty() {
-                            return false;
+        let safe_attrs = if self.display_forms
+            && matches!(
+                tag_name,
+                "form" | "input" | "button" | "fieldset" | "link" | "style" | "meta" | "base"
+            ) {
+            // Keep method and type even when unsupported so they cannot silently
+            // become GET or ordinary text. Never retain password defaults.
+            let sensitive = attrs.iter().any(|a| {
+                a.name.local.as_ref() == "type" && a.value.eq_ignore_ascii_case("password")
+            });
+            attrs
+                .into_iter()
+                .filter(|attr| {
+                    let key = attr.name.local.as_ref();
+                    if !attr.name.ns.is_empty() {
+                        return false;
+                    }
+                    match tag_name {
+                        "form" => matches!(key, "action" | "method" | "enctype" | "target"),
+                        "fieldset" => key == "disabled",
+                        "link" => matches!(
+                            key,
+                            "rel"
+                                | "href"
+                                | "type"
+                                | "media"
+                                | "disabled"
+                                | "integrity"
+                                | "crossorigin"
+                                | "title"
+                        ),
+                        "style" => matches!(key, "type" | "media" | "disabled"),
+                        "meta" => key == "http-equiv",
+                        "base" => key == "href",
+                        _ => {
+                            matches!(
+                                key,
+                                "name"
+                                    | "type"
+                                    | "checked"
+                                    | "required"
+                                    | "placeholder"
+                                    | "disabled"
+                                    | "readonly"
+                                    | "hidden"
+                                    | "form"
+                                    | "formaction"
+                                    | "formmethod"
+                                    | "formtarget"
+                                    | "formenctype"
+                            ) || (key == "value" && !sensitive)
                         }
-                        match tag_name {
-                            "form" => matches!(key, "action" | "method" | "enctype" | "target"),
-                            "fieldset" => key == "disabled",
-                            _ => {
-                                matches!(
-                                    key,
-                                    "name"
-                                        | "type"
-                                        | "checked"
-                                        | "required"
-                                        | "placeholder"
-                                        | "disabled"
-                                        | "readonly"
-                                        | "hidden"
-                                        | "form"
-                                        | "formaction"
-                                        | "formmethod"
-                                        | "formtarget"
-                                        | "formenctype"
-                                ) || (key == "value" && !sensitive)
-                            }
-                        }
-                    })
-                    .map(|attr| Attribute {
-                        name: attr.name,
-                        value: attr.value.to_string(),
-                    })
-                    .collect()
-            } else if self.security_context.is_element_allowed(tag_name) {
-                self.convert_attributes(attrs)
-            } else {
-                // For blocked elements, strip all attributes to minimize attack surface
-                Vec::new()
-            };
+                    }
+                })
+                .map(|attr| Attribute {
+                    name: attr.name,
+                    value: attr.value.to_string(),
+                })
+                .collect()
+        } else if self.security_context.is_element_allowed(tag_name) {
+            self.convert_attributes(attrs)
+        } else {
+            // For blocked elements, strip all attributes to minimize attack surface
+            Vec::new()
+        };
 
         // Create the element regardless of security status - security is applied at render time
         match self

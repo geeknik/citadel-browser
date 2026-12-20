@@ -149,7 +149,7 @@ pub async fn fetch_with_session(
 ) -> Result<HttpResponse, NetworkError> {
     let mut current = url.clone();
     for _ in 0..=MAX_REDIRECTS {
-        let resp = request_once(&current, extra_headers, None, session).await?;
+        let resp = request_once(&current, extra_headers, Fetch::Page, session).await?;
         if (300..400).contains(&resp.status) && resp.status != 304 {
             if let Some(location) = resp.header("location") {
                 let next = current.join(location).map_err(NetworkError::UrlError)?;
@@ -216,13 +216,13 @@ pub async fn post_form_with_session(
         ));
     }
     let mut current = url.clone();
-    let mut response = request_once(url, &[], Some(body), session).await?;
+    let mut response = request_once(url, &[], Fetch::Post(body), session).await?;
     for _ in 0..MAX_REDIRECTS {
         let Some(next) = form_redirect(&current, &response)? else {
             return Ok(response);
         };
         current = next;
-        response = request_once(&current, &[], None, session).await?;
+        response = request_once(&current, &[], Fetch::Page, session).await?;
     }
     if form_redirect(&current, &response)?.is_some() {
         return Err(NetworkError::ConnectionError(
@@ -267,6 +267,79 @@ fn form_redirect(current: &Url, response: &HttpResponse) -> Result<Option<Url>, 
     Ok(Some(next))
 }
 
+#[derive(Clone, Copy)]
+enum Fetch<'a> {
+    Page,
+    Post(&'a str),
+    Style,
+}
+
+const MAX_STYLE_BYTES: u64 = 256 * 1024;
+
+/// The host authorizes each isolated link against the final document origin.
+/// Do not follow redirects, attach cookies or accept response cookies.
+pub async fn fetch_stylesheet(document: &Url, href: &str) -> Option<String> {
+    let url = stylesheet_url(document, href)?;
+    let response = request_once(&url, &[], Fetch::Style, &()).await.ok()?;
+    stylesheet_text(response)
+}
+
+fn stylesheet_url(document: &Url, href: &str) -> Option<Url> {
+    if document.scheme() != "https"
+        || !document.username().is_empty()
+        || document.password().is_some()
+        || href.len() > 8192
+        || href.trim().is_empty()
+        || href.contains('\\')
+        || href.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let mut url = document.join(href.trim()).ok()?;
+    url.set_fragment(None);
+    if url.scheme() != "https"
+        || document.origin() != url.origin()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.as_str().len() > 8192
+        || url == document.join("").ok()?
+    {
+        return None;
+    }
+    Some(url)
+}
+
+fn stylesheet_text(response: HttpResponse) -> Option<String> {
+    let mut encodings = response
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("content-encoding"));
+    if let Some((_, encoding)) = encodings.next() {
+        if encodings.next().is_some()
+            || !["identity", "gzip", "x-gzip", "deflate"]
+                .iter()
+                .any(|e| encoding.eq_ignore_ascii_case(e))
+        {
+            return None;
+        }
+    }
+    let mut types = response
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("content-type"));
+    let mut mime = types.next()?.1.split(';').map(str::trim);
+    if response.status != 200
+        || types.next().is_some()
+        || !mime.next()?.eq_ignore_ascii_case("text/css")
+        || !mime.all(|v| {
+            v.eq_ignore_ascii_case("charset=utf-8") || v.eq_ignore_ascii_case("charset=\"utf-8\"")
+        })
+    {
+        return None;
+    }
+    String::from_utf8(response.body).ok()
+}
+
 /// Build the uniform, browser-like request line + header block.
 ///
 /// The header set, order, casing, and values are fixed and identical for every
@@ -278,12 +351,12 @@ fn build_request(
     target: &str,
     host: &str,
     extra_headers: &[(String, String)],
-    form_length: Option<usize>,
+    fetch: Fetch<'_>,
     cookie: Option<&str>,
 ) -> String {
     // Chrome's HTTP/1.1 navigation header order.
     let mut request = String::with_capacity(512);
-    request.push_str(if form_length.is_some() {
+    request.push_str(if matches!(fetch, Fetch::Post(_)) {
         "POST "
     } else {
         "GET "
@@ -304,20 +377,30 @@ fn build_request(
     request.push_str(USER_AGENT);
     request.push_str("\r\n");
     request.push_str("Accept: ");
-    request.push_str(ACCEPT);
+    request.push_str(if matches!(fetch, Fetch::Style) {
+        "text/css,*/*;q=0.1"
+    } else {
+        ACCEPT
+    });
     request.push_str("\r\n");
-    if let Some(length) = form_length {
+    if let Fetch::Post(body) = fetch {
         request.push_str("Sec-Fetch-Site: same-origin\r\nOrigin: https://");
         request.push_str(host);
         request.push_str("\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: ");
-        request.push_str(&length.to_string());
+        request.push_str(&body.len().to_string());
         request.push_str("\r\n");
-    } else {
+    } else if matches!(fetch, Fetch::Page) {
         request.push_str("Sec-Fetch-Site: none\r\n");
     }
-    request.push_str("Sec-Fetch-Mode: navigate\r\n");
-    request.push_str("Sec-Fetch-User: ?1\r\n");
-    request.push_str("Sec-Fetch-Dest: document\r\n");
+    if matches!(fetch, Fetch::Style) {
+        request.push_str(
+            "Sec-Fetch-Site: same-origin\r\nSec-Fetch-Mode: no-cors\r\nSec-Fetch-Dest: style\r\n",
+        );
+    } else {
+        request.push_str("Sec-Fetch-Mode: navigate\r\n");
+        request.push_str("Sec-Fetch-User: ?1\r\n");
+        request.push_str("Sec-Fetch-Dest: document\r\n");
+    }
     request.push_str("Accept-Encoding: ");
     request.push_str(ACCEPT_ENCODING);
     request.push_str("\r\n");
@@ -355,7 +438,7 @@ fn build_request(
 async fn request_once(
     url: &Url,
     extra_headers: &[(String, String)],
-    body: Option<&str>,
+    fetch: Fetch<'_>,
     session: &dyn CookieSession,
 ) -> Result<HttpResponse, NetworkError> {
     if url.scheme() != "https" {
@@ -380,6 +463,16 @@ async fn request_once(
 
     let authority = &url[url::Position::BeforeHost..url::Position::AfterPort];
 
+    let limit = if matches!(fetch, Fetch::Style) {
+        MAX_STYLE_BYTES
+    } else {
+        MAX_RESPONSE_BYTES
+    };
+    let wire_limit = if matches!(fetch, Fetch::Style) {
+        limit + 65536
+    } else {
+        limit
+    };
     let raw = tokio::time::timeout(REQUEST_TIMEOUT, async {
         let mut root_store = RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -394,15 +487,9 @@ async fn request_once(
         let mut tls = connector.connect(server_name, tcp).await?;
         // Select after the handshake so expiration and tab closure are observed.
         let cookie = session.header(url);
-        let request = build_request(
-            &target,
-            authority,
-            extra_headers,
-            body.map(str::len),
-            cookie.as_deref(),
-        );
+        let request = build_request(&target, authority, extra_headers, fetch, cookie.as_deref());
         tls.write_all(request.as_bytes()).await?;
-        if let Some(body) = body {
+        if let Fetch::Post(body) = fetch {
             tls.write_all(body.as_bytes()).await?;
         }
         tls.flush().await?;
@@ -413,7 +500,7 @@ async fn request_once(
         // `UnexpectedEof`; for HTTP it is a normal end-of-stream, so accept the
         // bytes received rather than failing the load. Truncation is still caught
         // downstream by HTTP framing (Content-Length / chunked) at the parse layer.
-        match tls.take(MAX_RESPONSE_BYTES).read_to_end(&mut buf).await {
+        match tls.take(wire_limit + 1).read_to_end(&mut buf).await {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
             Err(e) => return Err(e.into()),
@@ -423,13 +510,25 @@ async fn request_once(
     .await
     .map_err(|_| NetworkError::TimeoutError(REQUEST_TIMEOUT))??;
 
-    let response = parse_response(&raw, url.as_str())?;
+    if raw.len() as u64 > wire_limit {
+        return Err(NetworkError::ResourceError("response too large".into()));
+    }
+    let response = parse_response_limited(&raw, url.as_str(), limit)?;
     session.receive(url, &response.headers);
     Ok(response)
 }
 
 /// Parse a raw HTTP/1.1 response into status, headers, and (de-chunked) body.
+#[cfg(test)]
 fn parse_response(raw: &[u8], final_url: &str) -> Result<HttpResponse, NetworkError> {
+    parse_response_limited(raw, final_url, MAX_RESPONSE_BYTES)
+}
+
+fn parse_response_limited(
+    raw: &[u8],
+    final_url: &str,
+    limit: u64,
+) -> Result<HttpResponse, NetworkError> {
     let sep = find_subslice(raw, b"\r\n\r\n")
         .ok_or_else(|| NetworkError::ResourceError("malformed response (no header end)".into()))?;
     if sep > 65536 {
@@ -468,6 +567,26 @@ fn parse_response(raw: &[u8], final_url: &str) -> Result<HttpResponse, NetworkEr
     }
 
     let raw_body = raw.get(body_start..).unwrap_or(&[]);
+    if limit == MAX_STYLE_BYTES {
+        let mut lengths = headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"));
+        let mut transfers = headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding"));
+        let length = lengths.next();
+        let transfer = transfers.next();
+        if lengths.next().is_some()
+            || transfers.next().is_some()
+            || (length.is_some() && transfer.is_some())
+            || transfer.is_some_and(|(_, v)| !v.eq_ignore_ascii_case("chunked"))
+            || length.is_some_and(|(_, v)| v.parse::<usize>().ok() != Some(raw_body.len()))
+        {
+            return Err(NetworkError::ResourceError(
+                "invalid stylesheet framing".into(),
+            ));
+        }
+    }
     let is_chunked = headers.iter().any(|(k, v)| {
         k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
     });
@@ -482,12 +601,17 @@ fn parse_response(raw: &[u8], final_url: &str) -> Result<HttpResponse, NetworkEr
         .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
         .map(|(_, v)| v.trim().to_ascii_lowercase());
     let body = match content_encoding.as_deref() {
-        Some("gzip") | Some("x-gzip") => decompress_gzip(&framed)?,
-        Some("deflate") => decompress_deflate(&framed)?,
+        Some("gzip") | Some("x-gzip") => decompress_gzip(&framed, limit)?,
+        Some("deflate") => decompress_deflate(&framed, limit)?,
         // identity, empty, or an encoding we never advertised: pass through.
         _ => framed,
     };
 
+    if body.len() as u64 > limit {
+        return Err(NetworkError::ResourceError(
+            "decoded response too large".into(),
+        ));
+    }
     Ok(HttpResponse {
         status,
         headers,
@@ -534,10 +658,10 @@ fn dechunk(mut data: &[u8]) -> Result<Vec<u8>, NetworkError> {
 }
 
 /// Inflate a gzip body, bounding output to `MAX_RESPONSE_BYTES` (bomb guard).
-fn decompress_gzip(data: &[u8]) -> Result<Vec<u8>, NetworkError> {
+fn decompress_gzip(data: &[u8], limit: u64) -> Result<Vec<u8>, NetworkError> {
     let mut out = Vec::new();
     flate2::read::GzDecoder::new(data)
-        .take(MAX_RESPONSE_BYTES)
+        .take(limit + 1)
         .read_to_end(&mut out)
         .map_err(|e| NetworkError::ResourceError(format!("gzip decode failed: {e}")))?;
     Ok(out)
@@ -545,10 +669,10 @@ fn decompress_gzip(data: &[u8]) -> Result<Vec<u8>, NetworkError> {
 
 /// Inflate a `deflate` body. HTTP "deflate" is usually zlib-wrapped, but some
 /// servers send raw DEFLATE; try zlib first, then fall back. Bomb-bounded.
-fn decompress_deflate(data: &[u8]) -> Result<Vec<u8>, NetworkError> {
+fn decompress_deflate(data: &[u8], limit: u64) -> Result<Vec<u8>, NetworkError> {
     let mut out = Vec::new();
     if flate2::read::ZlibDecoder::new(data)
-        .take(MAX_RESPONSE_BYTES)
+        .take(limit + 1)
         .read_to_end(&mut out)
         .is_ok()
     {
@@ -556,7 +680,7 @@ fn decompress_deflate(data: &[u8]) -> Result<Vec<u8>, NetworkError> {
     }
     out.clear();
     flate2::read::DeflateDecoder::new(data)
-        .take(MAX_RESPONSE_BYTES)
+        .take(limit + 1)
         .read_to_end(&mut out)
         .map_err(|e| NetworkError::ResourceError(format!("deflate decode failed: {e}")))?;
     Ok(out)
@@ -581,6 +705,7 @@ mod tests {
         assert_eq!(r.status, 200);
         assert_eq!(r.header("content-type"), Some("text/html"));
         assert_eq!(r.body_text(), "Hello World");
+        assert!(parse_response_limited(raw, "https://x/", 10).is_err());
     }
 
     #[test]
@@ -597,8 +722,67 @@ mod tests {
     }
 
     #[test]
+    fn styles_require_same_origin_https_and_no_credentials() {
+        let base = Url::parse("https://example.org/docs/page").unwrap();
+        assert_eq!(
+            stylesheet_url(&base, "../a.css?v=1#part").unwrap().as_str(),
+            "https://example.org/a.css?v=1"
+        );
+        for href in [
+            "//other.example/a",
+            "http://example.org/a",
+            "https://example.org:8443/a",
+            "data:text/css,a",
+            "file:///tmp/a",
+            "https://u@example.org/a",
+            "#self",
+            "/a\nb",
+            "/a\\b",
+            &"a".repeat(8193),
+        ] {
+            assert!(stylesheet_url(&base, href).is_none());
+        }
+        let req = build_request("/a.css", "example.org", &[], Fetch::Style, None);
+        assert!(req.contains("Sec-Fetch-Dest: style\r\n"));
+        assert!(req.contains("Accept: text/css"));
+        for key in ["Cookie:", "Referer:", "Origin:", "Sec-Fetch-User:"] {
+            assert!(!req.contains(key));
+        }
+    }
+
+    #[test]
+    fn styles_require_complete_utf8_css_responses() {
+        let decode = |data: &[u8]| {
+            parse_response_limited(data, "https://example.org/a", MAX_STYLE_BYTES)
+                .ok()
+                .and_then(stylesheet_text)
+        };
+        assert_eq!(
+            decode(b"HTTP/1.1 200 OK\r\nContent-Type: text/css; charset=UTF-8\r\n\r\np{}")
+                .as_deref(),
+            Some("p{}")
+        );
+        for head in [
+            "302 Found\r\nContent-Type: text/css",
+            "200 OK\r\nContent-Type: text/html",
+            "200 OK\r\nContent-Type: text/css\r\nContent-Length: 9",
+            "200 OK\r\nContent-Type: text/css\r\nContent-Type: text/css",
+            "200 OK\r\nContent-Type: text/css\r\nContent-Encoding: br",
+        ] {
+            assert!(decode(format!("HTTP/1.1 {head}\r\n\r\np{{}}").as_bytes()).is_none());
+        }
+        assert!(decode(b"HTTP/1.1 200 OK\r\nContent-Type: text/css\r\n\r\n\xff").is_none());
+    }
+
+    #[test]
     fn post_headers_use_exact_length_and_origin() {
-        let request = build_request("/login", "example.org:8443", &[], Some(12), None);
+        let request = build_request(
+            "/login",
+            "example.org:8443",
+            &[],
+            Fetch::Post("a=1234567890"),
+            None,
+        );
         assert!(request.starts_with("POST /login HTTP/1.1\r\nHost: example.org:8443\r\n"));
         assert!(request.contains("\r\nOrigin: https://example.org:8443\r\n"));
         assert!(request.contains(
@@ -700,12 +884,12 @@ mod tests {
             ("CoOkIe".into(), "wrong=1".into()),
             ("Cookie ".into(), "wrong=2".into()),
         ];
-        for length in [None, Some(0)] {
-            let request = build_request("/", "example.org", &extra, length, Some("a=1; b=2"));
+        for fetch in [Fetch::Page, Fetch::Post("")] {
+            let request = build_request("/", "example.org", &extra, fetch, Some("a=1; b=2"));
             assert!(!request.contains("wrong"));
             assert_eq!(request.matches("\r\nCookie: a=1; b=2\r\n").count(), 1);
             assert!(
-                !build_request("/", "example.org", &extra, length, Some("x=1\r\ny: z"))
+                !build_request("/", "example.org", &extra, fetch, Some("x=1\r\ny: z"))
                     .contains("Cookie")
             );
         }
@@ -720,7 +904,7 @@ mod tests {
 
     #[test]
     fn request_is_a_uniform_browser_shape() {
-        let req = build_request("/", "example.com", &[], None, None);
+        let req = build_request("/", "example.com", &[], Fetch::Page, None);
         assert!(req.starts_with("GET / HTTP/1.1\r\nHost: example.com\r\n"));
         assert!(req.contains(&format!("\r\nUser-Agent: {USER_AGENT}\r\n")));
         assert!(req.contains("\r\nAccept: text/html,"));
@@ -751,7 +935,7 @@ mod tests {
             ("X-Test".to_string(), "ok".to_string()),
             ("X-Inject".to_string(), "a\r\nEvil: 1".to_string()),
         ];
-        let req = build_request("/", "h", &extra, None, None);
+        let req = build_request("/", "h", &extra, Fetch::Page, None);
         // Managed identity headers are not overridable.
         assert!(!req.contains("EvilBot"));
         assert_eq!(req.matches("\r\nUser-Agent:").count(), 1);
@@ -778,5 +962,6 @@ mod tests {
 
         let r = parse_response(&raw, "https://x/").unwrap();
         assert_eq!(r.body_text(), "Hello World");
+        assert!(parse_response_limited(&raw, "https://x/", 10).is_err());
     }
 }

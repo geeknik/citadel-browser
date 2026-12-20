@@ -111,6 +111,7 @@ impl BrowserEngine {
                 dom: Some(dom),
                 stylesheet: Some(stylesheet),
                 raw_html,
+                allow_external_css: false,
             });
         }
 
@@ -211,6 +212,8 @@ impl BrowserEngine {
         retry_possible: bool,
     ) -> Result<ParsedPageData, LoadingError> {
         // The document origin is the final response origin, including after GET redirects.
+        // Until CSP is evaluated, suppress external style requests on protected pages.
+        let allow_external_css = response.header("content-security-policy").is_none();
         let content_text = response.body_text();
         let final_url = response.final_url;
         drop(response.body);
@@ -246,6 +249,7 @@ impl BrowserEngine {
             dom: Some(dom),
             stylesheet: Some(stylesheet),
             raw_html: content_text,
+            allow_external_css,
         })
     }
 
@@ -871,7 +875,7 @@ mod tests {
             assert!(!error.message.contains("synthetic"));
             let response = citadel_networking::HttpResponse {
                 status: 200,
-                headers: vec![],
+                headers: vec![("Content-Security-Policy".into(), "style-src 'none'".into())],
                 body: b"<html><body>Redirected</body></html>".to_vec(),
                 final_url: action.to_string(),
             };
@@ -880,6 +884,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(page.url, action.as_str());
+            assert!(!page.allow_external_css);
 
             let invalid_url = Url::parse("ftp://example.com").expect("URL parsing should succeed");
             let load_result = engine

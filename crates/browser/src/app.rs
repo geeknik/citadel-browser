@@ -433,6 +433,7 @@ pub struct ParsedPageData {
     /// The raw, untrusted HTML bytes — handed to the tab's ZKVM boundary for
     /// isolated parsing/layout. The host never parses these for display.
     pub raw_html: String,
+    pub allow_external_css: bool,
 }
 
 // Raw HTML may contain hidden CSRF tokens and other private data.
@@ -811,7 +812,15 @@ impl Application for CitadelBrowser {
                             ),
                             // Render the page INSIDE the tab's zero-knowledge boundary.
                             Command::perform(
-                                Self::render_via_zkvm(tab_id, render_url, raw_html, viewport_width),
+                                Self::render_document(
+                                    tab_id,
+                                    render_url,
+                                    raw_html,
+                                    viewport_width,
+                                    page_data.allow_external_css
+                                        && self.network_config.privacy_level
+                                            != PrivacyLevel::Maximum,
+                                ),
                                 move |(tid, rendered)| {
                                     Message::ZkVmRendered(tid, navigation, rendered)
                                 },
@@ -1349,16 +1358,63 @@ impl Application for CitadelBrowser {
 }
 
 impl CitadelBrowser {
-    /// Render a page inside the tab's zero-knowledge boundary.
-    ///
-    /// Spins up an isolated renderer task bound to a fresh AES-256-GCM encrypted
-    /// channel, sends ONLY the raw untrusted bytes across, and awaits the
-    /// sanitized display list. The host never parses the markup for display.
+    #[cfg(test)]
     async fn render_via_zkvm(
         tab_id: uuid::Uuid,
         url: String,
         raw_html: String,
         viewport_width: f32,
+    ) -> (uuid::Uuid, Option<citadel_tabs::RenderedContent>) {
+        Self::render_document(tab_id, url, raw_html, viewport_width, false).await
+    }
+
+    // A single bounded batch. Preserve link order even when downloads finish out of order.
+    async fn fetch_styles(document: &str, params: &str) -> Option<String> {
+        use citadel_tabs::zkvm_renderer::{MAX_LINK_BYTES, MAX_SHEETS};
+        if params.len() > MAX_SHEETS * (6 * MAX_LINK_BYTES + 4) + 2 {
+            return None;
+        }
+        let links: Vec<String> = serde_json::from_str(params).ok()?;
+        if links.is_empty() || links.len() > MAX_SHEETS {
+            return None;
+        }
+        let document = Url::parse(document).ok()?;
+        let mut pending = tokio::task::JoinSet::new();
+        let mut sheets = vec![None; links.len()];
+        for (i, href) in links.iter().enumerate() {
+            if links[..i].contains(href) {
+                continue;
+            }
+            let document = document.clone();
+            let href = href.clone();
+            pending.spawn(async move {
+                (
+                    i,
+                    citadel_networking::http::fetch_stylesheet(&document, &href).await,
+                )
+            });
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while let Ok(Some(result)) = tokio::time::timeout_at(deadline, pending.join_next()).await {
+            if let Ok((i, css)) = result {
+                for (j, link) in links.iter().enumerate() {
+                    if link == &links[i] {
+                        sheets[j] = css.clone();
+                    }
+                }
+            }
+        }
+        // Dropping the JoinSet cancels outstanding downloads.
+        serde_json::to_string(&sheets).ok()
+    }
+
+    /// The renderer discovers links and parses CSS. The host controls network access.
+    async fn render_document(
+        tab_id: uuid::Uuid,
+        url: String,
+        raw_html: String,
+        viewport_width: f32,
+        allow_styles: bool,
     ) -> (uuid::Uuid, Option<citadel_tabs::RenderedContent>) {
         use citadel_zkvm::{Channel, ChannelMessage};
 
@@ -1394,7 +1450,12 @@ impl CitadelBrowser {
 
         if let Err(e) = host_side
             .send(ChannelMessage::Control {
-                command: "render_page".to_string(),
+                command: if allow_styles {
+                    "render_with_styles"
+                } else {
+                    "render_page"
+                }
+                .into(),
                 params,
             })
             .await
@@ -1403,7 +1464,27 @@ impl CitadelBrowser {
             return (tab_id, None);
         }
 
-        match tokio::time::timeout(std::time::Duration::from_secs(15), host_side.receive()).await {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut reply = tokio::time::timeout_at(deadline, host_side.receive()).await;
+        if let Ok(Ok(ChannelMessage::Control { command, params })) = &reply {
+            if allow_styles && command == "stylesheet_requests" {
+                let Some(data) = Self::fetch_styles(&request.url, params).await else {
+                    return (tab_id, None);
+                };
+                if host_side
+                    .send(ChannelMessage::Control {
+                        command: "stylesheet_data".into(),
+                        params: data,
+                    })
+                    .await
+                    .is_err()
+                {
+                    return (tab_id, None);
+                }
+                reply = tokio::time::timeout_at(deadline, host_side.receive()).await;
+            }
+        }
+        match reply {
             Ok(Ok(ChannelMessage::Control { command, params }))
                 if command == "rendered_content" =>
             {
@@ -1831,7 +1912,30 @@ mod tab_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::TabHistory;
+    use super::{CitadelBrowser, TabHistory};
+
+    #[tokio::test]
+    async fn blocked_styles_do_not_prevent_inline_rendering() {
+        let url = "https://example.org/page";
+        assert!(
+            CitadelBrowser::fetch_styles(url, r#"["a","b","c","d","e"]"#)
+                .await
+                .is_none()
+        );
+        let html = r#"<link rel="stylesheet" href="https://elsewhere.example/a.css">
+            <style>body { background-color: #112233; }</style><p>OK</p>"#;
+        for enabled in [true, false] {
+            let (_, result) = CitadelBrowser::render_document(
+                uuid::Uuid::new_v4(),
+                url.into(),
+                html.into(),
+                640.,
+                enabled,
+            )
+            .await;
+            assert_eq!(result.unwrap().background, [17, 34, 51]);
+        }
+    }
 
     #[test]
     fn redirected_form_history_uses_the_landing_page() {
