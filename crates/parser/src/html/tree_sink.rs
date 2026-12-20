@@ -174,7 +174,7 @@ impl TreeSink for HtmlTreeSink {
                             return false;
                         }
                         match tag_name {
-                            "form" => matches!(key, "action" | "method"),
+                            "form" => matches!(key, "action" | "method" | "enctype" | "target"),
                             "fieldset" => key == "disabled",
                             _ => {
                                 matches!(

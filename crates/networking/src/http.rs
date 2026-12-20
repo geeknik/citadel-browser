@@ -119,7 +119,7 @@ pub async fn fetch(
 ) -> Result<HttpResponse, NetworkError> {
     let mut current = url.clone();
     for _ in 0..=MAX_REDIRECTS {
-        let resp = request_once(&current, extra_headers).await?;
+        let resp = request_once(&current, extra_headers, None).await?;
         if (300..400).contains(&resp.status) && resp.status != 304 {
             if let Some(location) = resp.header("location") {
                 let next = current.join(location).map_err(NetworkError::UrlError)?;
@@ -137,6 +137,48 @@ pub async fn fetch(
     Err(NetworkError::ConnectionError("too many redirects".into()))
 }
 
+fn valid_form_body(body: &str) -> bool {
+    if body.len() > 8192 {
+        return false;
+    }
+    let mut encoded = url::form_urlencoded::Serializer::new(String::new());
+    for (index, (name, value)) in url::form_urlencoded::parse(body.as_bytes()).enumerate() {
+        if index >= 128
+            || name.is_empty()
+            || name.len() > 256
+            || value.len() > 2048
+            || name.chars().chain(value.chars()).any(char::is_control)
+        {
+            return false;
+        }
+        encoded.append_pair(&name, &value);
+    }
+    // Reject malformed escapes, lossy UTF-8 and ambiguous field separators.
+    encoded.finish() == body
+}
+
+/// One same-origin HTTPS submission. Never follow redirects or retry a body.
+pub async fn post_form(
+    document: &Url,
+    url: &Url,
+    body: &str,
+) -> Result<HttpResponse, NetworkError> {
+    if url.scheme() != "https"
+        || document.scheme() != "https"
+        || document.origin() != url.origin()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || url.as_str().len() > 8192
+        || !valid_form_body(body)
+    {
+        return Err(NetworkError::ResourceError(
+            "invalid form submission".into(),
+        ));
+    }
+    request_once(url, &[], Some(body)).await
+}
+
 /// Build the uniform, browser-like request line + header block.
 ///
 /// The header set, order, casing, and values are fixed and identical for every
@@ -144,10 +186,19 @@ pub async fn fetch(
 /// do not manage (e.g. conditional-request validators); managed headers and any
 /// CRLF-bearing entries are dropped, so a caller cannot perturb the shape or
 /// smuggle headers via injection.
-fn build_request(target: &str, host: &str, extra_headers: &[(String, String)]) -> String {
+fn build_request(
+    target: &str,
+    host: &str,
+    extra_headers: &[(String, String)],
+    form_length: Option<usize>,
+) -> String {
     // Chrome's HTTP/1.1 navigation header order.
     let mut request = String::with_capacity(512);
-    request.push_str("GET ");
+    request.push_str(if form_length.is_some() {
+        "POST "
+    } else {
+        "GET "
+    });
     request.push_str(target);
     request.push_str(" HTTP/1.1\r\n");
     request.push_str("Host: ");
@@ -166,7 +217,15 @@ fn build_request(target: &str, host: &str, extra_headers: &[(String, String)]) -
     request.push_str("Accept: ");
     request.push_str(ACCEPT);
     request.push_str("\r\n");
-    request.push_str("Sec-Fetch-Site: none\r\n");
+    if let Some(length) = form_length {
+        request.push_str("Sec-Fetch-Site: same-origin\r\nOrigin: https://");
+        request.push_str(host);
+        request.push_str("\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: ");
+        request.push_str(&length.to_string());
+        request.push_str("\r\n");
+    } else {
+        request.push_str("Sec-Fetch-Site: none\r\n");
+    }
     request.push_str("Sec-Fetch-Mode: navigate\r\n");
     request.push_str("Sec-Fetch-User: ?1\r\n");
     request.push_str("Sec-Fetch-Dest: document\r\n");
@@ -193,10 +252,11 @@ fn build_request(target: &str, host: &str, extra_headers: &[(String, String)]) -
     request
 }
 
-/// Perform a single HTTPS GET (no redirect following).
+/// Perform a single HTTPS request (no redirect following).
 async fn request_once(
     url: &Url,
     extra_headers: &[(String, String)],
+    body: Option<&str>,
 ) -> Result<HttpResponse, NetworkError> {
     if url.scheme() != "https" {
         return Err(NetworkError::HttpsEnforcementError(format!(
@@ -218,7 +278,8 @@ async fn request_once(
         target.push_str(query);
     }
 
-    let request = build_request(&target, host, extra_headers);
+    let authority = &url[url::Position::BeforeHost..url::Position::AfterPort];
+    let request = build_request(&target, authority, extra_headers, body.map(str::len));
 
     let raw = tokio::time::timeout(REQUEST_TIMEOUT, async {
         let mut root_store = RootCertStore::empty();
@@ -233,6 +294,9 @@ async fn request_once(
         let tcp = TcpStream::connect((host, port)).await?;
         let mut tls = connector.connect(server_name, tcp).await?;
         tls.write_all(request.as_bytes()).await?;
+        if let Some(body) = body {
+            tls.write_all(body.as_bytes()).await?;
+        }
         tls.flush().await?;
 
         let mut buf = Vec::new();
@@ -404,8 +468,52 @@ mod tests {
     }
 
     #[test]
+    fn post_headers_use_exact_length_and_origin() {
+        let request = build_request("/login", "example.org:8443", &[], Some(12));
+        assert!(request.starts_with("POST /login HTTP/1.1\r\nHost: example.org:8443\r\n"));
+        assert!(request.contains("\r\nOrigin: https://example.org:8443\r\n"));
+        assert!(request.contains(
+            "\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 12\r\n"
+        ));
+        assert!(request.ends_with("\r\n\r\n"));
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_posts_before_network_io() {
+        let doc = Url::parse("https://example.org/").unwrap();
+        for action in [
+            "http://example.org/",
+            "https://other.example/",
+            "https://example.org:8443/",
+            "https://u@example.org/",
+            "https://example.org/#x",
+        ] {
+            assert!(matches!(
+                post_form(&doc, &Url::parse(action).unwrap(), "").await,
+                Err(NetworkError::ResourceError(_))
+            ));
+        }
+        assert!(valid_form_body("q=one+two&q=%CE%94%26&empty="));
+        for body in [
+            "x=1\r\n",
+            "x=%0A",
+            "x=%FF",
+            "x=%",
+            "=1",
+            "x=1&&y=2",
+            &"x=1&".repeat(129),
+            &"x".repeat(8193),
+        ] {
+            assert!(matches!(
+                post_form(&doc, &doc, body).await,
+                Err(NetworkError::ResourceError(_))
+            ));
+        }
+    }
+
+    #[test]
     fn request_is_a_uniform_browser_shape() {
-        let req = build_request("/", "example.com", &[]);
+        let req = build_request("/", "example.com", &[], None);
         assert!(req.starts_with("GET / HTTP/1.1\r\nHost: example.com\r\n"));
         assert!(req.contains(&format!("\r\nUser-Agent: {USER_AGENT}\r\n")));
         assert!(req.contains("\r\nAccept: text/html,"));
@@ -436,7 +544,7 @@ mod tests {
             ("X-Test".to_string(), "ok".to_string()),
             ("X-Inject".to_string(), "a\r\nEvil: 1".to_string()),
         ];
-        let req = build_request("/", "h", &extra);
+        let req = build_request("/", "h", &extra, None);
         // Managed identity headers are not overridable.
         assert!(!req.contains("EvilBot"));
         assert_eq!(req.matches("\r\nUser-Agent:").count(), 1);

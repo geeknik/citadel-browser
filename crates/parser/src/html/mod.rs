@@ -77,8 +77,7 @@ mod tests {
 
     #[test]
     fn form_metadata_is_scoped_to_isolated_layout() {
-        let html =
-            r#"<form method="post"><input type="password" value="discard" onclick="bad"></form>"#;
+        let html = r#"<form method="post" enctype="multipart/form-data" target="_blank"><input type="password" value="discard" onclick="bad"></form>"#;
         let context = Arc::new(SecurityContext::new(15));
         let ordinary = parse_html(html, context.clone()).unwrap();
         let display = parse_for_display(html, context).unwrap();
@@ -88,6 +87,12 @@ mod tests {
             guard.as_element().unwrap().get_attribute(key)
         };
         assert_eq!(attr(&ordinary, "form", "method"), None);
+        assert_eq!(attr(&ordinary, "form", "enctype"), None);
+        assert_eq!(
+            attr(&display, "form", "enctype").as_deref(),
+            Some("multipart/form-data")
+        );
+        assert_eq!(attr(&display, "form", "target").as_deref(), Some("_blank"));
         assert_eq!(attr(&ordinary, "input", "type"), None);
         assert_eq!(attr(&display, "form", "method").as_deref(), Some("post"));
         assert_eq!(attr(&display, "input", "type").as_deref(), Some("password"));

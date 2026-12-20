@@ -172,16 +172,53 @@ impl BrowserEngine {
                 retry_possible: true,
             })?;
 
+        self.parse_response_page(response, start_time, true).await
+    }
+
+    /// Submit once, keeping the body out of navigation state and errors.
+    pub async fn post_form_page(
+        &self,
+        document: &Url,
+        action: &Url,
+        body: &str,
+    ) -> Result<ParsedPageData, LoadingError> {
+        let start_time = std::time::Instant::now();
+        let failure = || LoadingError {
+            error_type: ErrorType::Network,
+            message: "Form submission failed or redirected".into(),
+            url: action.to_string(),
+            timestamp: std::time::SystemTime::now(),
+            retry_possible: false,
+        };
+        let response = citadel_networking::http::post_form(document, action, body)
+            .await
+            .map_err(|_| failure())?;
+        if !(200..300).contains(&response.status) {
+            return Err(failure());
+        }
+        self.parse_response_page(response, start_time, false).await
+    }
+
+    async fn parse_response_page(
+        &self,
+        response: citadel_networking::HttpResponse,
+        start_time: std::time::Instant,
+        retry_possible: bool,
+    ) -> Result<ParsedPageData, LoadingError> {
+        // The document origin is the final response origin, including after GET redirects.
+        let content_text = response.body_text();
+        let final_url = response.final_url;
+        drop(response.body);
         // Parse and sanitize the HTML content
         let (title, content, element_count, security_warnings, dom, stylesheet) = self
-            .parse_html_content_enhanced(&response, final_url.as_str())
+            .parse_html_content_enhanced(&content_text, final_url.as_str())
             .await
             .map_err(|e| LoadingError {
                 error_type: ErrorType::Content,
                 message: e,
                 url: final_url.to_string(),
                 timestamp: std::time::SystemTime::now(),
-                retry_possible: true,
+                retry_possible,
             })?;
 
         let load_time_ms = start_time.elapsed().as_millis() as u64;
@@ -190,20 +227,20 @@ impl BrowserEngine {
             "✅ Page loaded successfully in {}ms: {} elements, {} bytes",
             load_time_ms,
             element_count,
-            response.len()
+            content_text.len()
         );
 
         Ok(ParsedPageData {
             title,
             content,
             element_count,
-            size_bytes: response.len(),
-            url: final_url.to_string(),
+            size_bytes: content_text.len(),
+            url: final_url,
             load_time_ms,
             security_warnings,
             dom: Some(dom),
             stylesheet: Some(stylesheet),
-            raw_html: response.clone(),
+            raw_html: content_text,
         })
     }
 
@@ -235,7 +272,9 @@ impl BrowserEngine {
         log::debug!("📍 Using std system DNS resolution");
 
         // Make HTTP request
-        let response = self.make_http_request(request).await?;
+        let fetched = self.make_http_request(request).await?;
+        let response = fetched.body_text();
+        let final_url = fetched.final_url;
 
         // Parse and sanitize the HTML content
         let (title, content, element_count) = self
@@ -257,11 +296,12 @@ impl BrowserEngine {
     }
 
     /// Make an HTTP request using the in-house HTTPS client (no reqwest/hyper).
-    async fn make_http_request(&self, request: Request) -> Result<String, String> {
-        // The in-house client is GET-only for now (page loads are GET). Form POST
-        // will need a small extension to citadel_networking::http.
+    async fn make_http_request(
+        &self,
+        request: Request,
+    ) -> Result<citadel_networking::HttpResponse, String> {
         if !matches!(request.method(), Method::GET) {
-            return Err("only GET is supported by the in-house HTTPS client".to_string());
+            return Err("expected a page GET request".to_string());
         }
 
         // Forward the privacy headers the Request was prepared with.
@@ -279,9 +319,7 @@ impl BrowserEngine {
             return Err(format!("HTTP error: status {}", response.status));
         }
 
-        let content = response.body_text();
-        log::info!("Successfully fetched {} bytes", content.len());
-        Ok(content)
+        Ok(response)
     }
 
     /// Parse HTML content with enhanced security and privacy protections
@@ -818,7 +856,25 @@ mod tests {
 
             let engine = BrowserEngine::new(runtime, network_config, security_context).await?;
 
-            // Test invalid URL scheme
+            // A rejected POST must never offer a retry or expose the body.
+            let source = Url::parse("https://source.example/").unwrap();
+            let action = Url::parse("https://destination.example/login").unwrap();
+            let result = engine.post_form_page(&source, &action, "q=synthetic").await;
+            let error = result.expect_err("cross-origin POST must fail");
+            assert!(!error.retry_possible);
+            assert!(!error.message.contains("synthetic"));
+            let response = citadel_networking::HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: b"<html><body>Redirected</body></html>".to_vec(),
+                final_url: action.to_string(),
+            };
+            let page = engine
+                .parse_response_page(response, std::time::Instant::now(), true)
+                .await
+                .unwrap();
+            assert_eq!(page.url, action.as_str());
+
             let invalid_url = Url::parse("ftp://example.com").expect("URL parsing should succeed");
             let load_result = engine
                 .load_page_with_progress(invalid_url, uuid::Uuid::new_v4())
