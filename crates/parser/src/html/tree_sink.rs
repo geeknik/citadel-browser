@@ -160,11 +160,9 @@ impl TreeSink for HtmlTreeSink {
         let safe_attrs =
             if self.display_forms && matches!(tag_name, "form" | "input" | "button" | "fieldset") {
                 // Keep method and type even when unsupported so they cannot silently
-                // become GET or ordinary text. Drop password and hidden defaults.
+                // become GET or ordinary text. Never retain password defaults.
                 let sensitive = attrs.iter().any(|a| {
-                    a.name.local.as_ref() == "type"
-                        && (a.value.eq_ignore_ascii_case("password")
-                            || a.value.eq_ignore_ascii_case("hidden"))
+                    a.name.local.as_ref() == "type" && a.value.eq_ignore_ascii_case("password")
                 });
                 attrs
                     .into_iter()

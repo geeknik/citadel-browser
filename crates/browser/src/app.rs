@@ -101,6 +101,12 @@ impl TabHistory {
         self.current = self.entries.len().saturating_sub(1);
     }
 
+    fn resolve_current(&mut self, final_url: &str) {
+        if let Some(entry) = self.entries.get_mut(self.current) {
+            final_url.clone_into(entry);
+        }
+    }
+
     fn can_back(&self) -> bool {
         self.current > 0 && !self.entries.is_empty()
     }
@@ -411,7 +417,7 @@ pub enum ErrorType {
 }
 
 /// Structured page data from the engine
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ParsedPageData {
     pub title: String,
     pub content: String,
@@ -427,6 +433,15 @@ pub struct ParsedPageData {
     /// The raw, untrusted HTML bytes — handed to the tab's ZKVM boundary for
     /// isolated parsing/layout. The host never parses these for display.
     pub raw_html: String,
+}
+
+// Raw HTML may contain hidden CSRF tokens and other private data.
+impl std::fmt::Debug for ParsedPageData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParsedPageData")
+            .field("size_bytes", &self.size_bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Application for CitadelBrowser {
@@ -726,7 +741,7 @@ impl Application for CitadelBrowser {
                     return Command::none();
                 }
                 self.loading_states.remove(&tab_id);
-                // An HTTPS upgrade may have changed the requested address.
+                // Redirects and HTTPS upgrades can change the requested address.
                 if self.get_active_tab_id() == Some(tab_id)
                     && self
                         .tab_history
@@ -743,6 +758,10 @@ impl Application for CitadelBrowser {
 
                 match result {
                     Ok(page_data) => {
+                        // Back/forward must revisit the final page, never the POST endpoint.
+                        if let Some(history) = self.tab_history.get_mut(&tab_id) {
+                            history.resolve_current(&page_data.url);
+                        }
                         log::info!(
                             "Page loaded: {} elements, {} bytes",
                             page_data.element_count,
@@ -1404,8 +1423,8 @@ impl CitadelBrowser {
                     }
                 }
             }
-            Ok(Ok(other)) => {
-                log::error!("🚨 ZKVM returned unexpected message: {:?}", other);
+            Ok(Ok(_)) => {
+                log::error!("🚨 ZKVM returned unexpected message");
                 (tab_id, None)
             }
             Ok(Err(e)) => {
@@ -1813,6 +1832,22 @@ mod tab_tests;
 #[cfg(test)]
 mod tests {
     use super::TabHistory;
+
+    #[test]
+    fn redirected_form_history_uses_the_landing_page() {
+        let mut history = TabHistory::default();
+        history.record("https://example.org/login".into());
+        history.record("https://example.org/submit".into());
+        history.resolve_current("https://example.org/account");
+        assert_eq!(
+            history.go_back().as_deref(),
+            Some("https://example.org/login")
+        );
+        assert_eq!(
+            history.go_forward().as_deref(),
+            Some("https://example.org/account")
+        );
+    }
 
     #[test]
     fn history_back_forward_truncate_and_dedup() {

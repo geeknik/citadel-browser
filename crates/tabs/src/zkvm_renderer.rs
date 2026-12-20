@@ -133,6 +133,22 @@ pub struct SecurityMetadata {
     pub external_scripts_skipped: usize,
 }
 
+/// Nonvisual POST data in document order, separate from paintable items.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HiddenField {
+    pub form: usize,
+    pub before: usize,
+    pub name: String,
+    pub value: String,
+}
+
+impl std::fmt::Debug for HiddenField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HiddenField(redacted)")
+    }
+}
+
 /// Fully rendered, sanitized content ready for the host to paint.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RenderedContent {
@@ -142,6 +158,8 @@ pub struct RenderedContent {
     pub title: String,
     /// The flat, positioned display list (the render output).
     pub display_list: Vec<DisplayItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_fields: Vec<HiddenField>,
     /// Total canvas width in logical pixels (the viewport).
     pub width: f32,
     /// Total content height in logical pixels (for scrolling).
@@ -159,6 +177,8 @@ struct StyleCtx<'a> {
     sheet: &'a CitadelStylesheet,
     form: Option<(usize, &'a str, bool)>,
     controls: &'a std::cell::Cell<usize>,
+    hidden: &'a std::cell::RefCell<Vec<HiddenField>>,
+    invalid_form: &'a std::cell::Cell<bool>,
     /// Viewport width / height in px, for resolving vw/vh/percent lengths.
     vw: f32,
     vh: f32,
@@ -321,6 +341,7 @@ pub fn render_in_isolation(request: &RenderRequest) -> RenderedContent {
                 url: request.url.clone(),
                 title: String::new(),
                 display_list: Vec::new(),
+                hidden_fields: Vec::new(),
                 width: vw,
                 height: 0.0,
                 background: [255, 255, 255],
@@ -344,10 +365,13 @@ pub fn render_in_isolation(request: &RenderRequest) -> RenderedContent {
         rules: Vec::new(),
         security_context,
     });
+    let hidden = std::cell::RefCell::new(Vec::new());
     let ctx = StyleCtx {
         sheet: &sheet,
         form: None,
         controls: &std::cell::Cell::new(0),
+        hidden: &hidden,
+        invalid_form: &std::cell::Cell::new(false),
         vw,
         vh,
     };
@@ -388,6 +412,7 @@ pub fn render_in_isolation(request: &RenderRequest) -> RenderedContent {
         url: request.url.clone(),
         title: dom.get_title(),
         display_list: items,
+        hidden_fields: hidden.into_inner(),
         width: vw,
         height,
         background,
@@ -923,6 +948,36 @@ fn push_link(
     });
 }
 
+fn collect_hidden(el: &citadel_parser::dom::Element, ctx: &StyleCtx, before: usize) {
+    let Some((form, _, true)) = ctx.form else {
+        return;
+    };
+    if el.has_attribute("disabled") || el.has_attribute("form") {
+        return;
+    }
+    let name = el.get_attribute("name").unwrap_or_default();
+    if name.is_empty() {
+        return;
+    }
+    let value = el.get_attribute("value").unwrap_or_default();
+    if ctx.controls.get() >= MAX_CONTROLS
+        || name.len() > 256
+        || value.len() > MAX_VALUE_BYTES
+        || name.chars().chain(value.chars()).any(char::is_control)
+    {
+        // Never submit a partial POST when a token cannot be represented.
+        ctx.invalid_form.set(true);
+        return;
+    }
+    ctx.controls.set(ctx.controls.get() + 1);
+    ctx.hidden.borrow_mut().push(HiddenField {
+        form,
+        before,
+        name,
+        value,
+    });
+}
+
 fn control_for(el: &citadel_parser::dom::Element, ctx: &StyleCtx) -> Option<FormControl> {
     let (form, action, post) = ctx.form?;
     if ctx.controls.get() >= MAX_CONTROLS
@@ -1017,6 +1072,14 @@ fn collect_blocks(
                 return;
             }
 
+            if tag == "input"
+                && el
+                    .get_attribute("type")
+                    .is_some_and(|t| t.eq_ignore_ascii_case("hidden"))
+            {
+                collect_hidden(el, ctx, out.len());
+                return;
+            }
             if tag == "input" || tag == "button" {
                 let Some(control) = control_for(el, ctx) else {
                     return;
@@ -1055,6 +1118,8 @@ fn collect_blocks(
             // Scope controls to their enclosing form. Never downgrade a POST.
             let action;
             let scoped;
+            let start = out.len();
+            let invalid_form = std::cell::Cell::new(false);
             let ctx = if tag == "form" || (tag == "fieldset" && el.has_attribute("disabled")) {
                 action = el.get_attribute("action").unwrap_or_default();
                 let method = el.get_attribute("method").unwrap_or_else(|| "get".into());
@@ -1072,7 +1137,9 @@ fn collect_blocks(
                     && (action.is_empty()
                         || sanitize_href(Some(action.clone()), blocked).is_some());
                 scoped = StyleCtx {
-                    form: enabled.then_some((out.len(), action.as_str(), post)),
+                    // A hidden-only form consumes no visual items, but still needs a unique ID.
+                    form: enabled.then_some((ctx.controls.get(), action.as_str(), post)),
+                    invalid_form: &invalid_form,
                     ..*ctx
                 };
                 &scoped
@@ -1098,6 +1165,13 @@ fn collect_blocks(
                 collect_child(child, &mut inline, out, blocked, &style, ctx);
             }
             flush_inline(&mut inline, out, &style);
+            if invalid_form.get() {
+                *blocked = blocked.saturating_add(1);
+                out.truncate(start);
+                if let Some((form, _, _)) = ctx.form {
+                    ctx.hidden.borrow_mut().retain(|field| field.form != form);
+                }
+            }
         }
         _ => {}
     }

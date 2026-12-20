@@ -187,7 +187,7 @@ fn valid_form_body(body: &str) -> bool {
     encoded.finish() == body
 }
 
-/// One same-origin HTTPS submission. Never follow redirects or retry a body.
+/// Submit once. Follow safe redirects with a fresh GET, never replay the body.
 pub async fn post_form(
     document: &Url,
     url: &Url,
@@ -215,7 +215,56 @@ pub async fn post_form_with_session(
             "invalid form submission".into(),
         ));
     }
-    request_once(url, &[], Some(body), session).await
+    let mut current = url.clone();
+    let mut response = request_once(url, &[], Some(body), session).await?;
+    for _ in 0..MAX_REDIRECTS {
+        let Some(next) = form_redirect(&current, &response)? else {
+            return Ok(response);
+        };
+        current = next;
+        response = request_once(&current, &[], None, session).await?;
+    }
+    if form_redirect(&current, &response)?.is_some() {
+        return Err(NetworkError::ConnectionError(
+            "too many form redirects".into(),
+        ));
+    }
+    Ok(response)
+}
+
+// Apply the origin restriction at every hop, including after the first GET.
+fn form_redirect(current: &Url, response: &HttpResponse) -> Result<Option<Url>, NetworkError> {
+    if !(300..400).contains(&response.status) {
+        return Ok(None);
+    }
+    let blocked = || NetworkError::ResourceError("blocked form redirect".into());
+    if !matches!(response.status, 301..=303) {
+        return Err(blocked());
+    }
+    let mut locations = response
+        .headers
+        .iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case("location"));
+    let (_, location) = locations.next().ok_or_else(blocked)?;
+    if locations.next().is_some()
+        || location.trim().is_empty()
+        || location.len() > 8192
+        || location.contains('\\')
+        || location.chars().any(char::is_control)
+    {
+        return Err(blocked());
+    }
+    let mut next = current.join(location).map_err(|_| blocked())?;
+    if next.scheme() != "https"
+        || next.origin() != current.origin()
+        || !next.username().is_empty()
+        || next.password().is_some()
+        || next.as_str().len() > 8192
+    {
+        return Err(blocked());
+    }
+    next.set_fragment(None);
+    Ok(Some(next))
 }
 
 /// Build the uniform, browser-like request line + header block.
@@ -556,6 +605,47 @@ mod tests {
             "\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 12\r\n"
         ));
         assert!(request.ends_with("\r\n\r\n"));
+    }
+
+    #[test]
+    fn form_redirects_stay_on_origin_and_never_require_replay() {
+        let source = Url::parse("https://example.org/auth/login").unwrap();
+        let mut response = HttpResponse {
+            status: 303,
+            headers: vec![("Location".into(), "../account#top".into())],
+            body: vec![],
+            final_url: source.to_string(),
+        };
+        for status in [301, 302, 303] {
+            response.status = status;
+            assert_eq!(
+                form_redirect(&source, &response).unwrap().unwrap().as_str(),
+                "https://example.org/account"
+            );
+        }
+        for status in [300, 304, 307, 308] {
+            response.status = status;
+            assert!(form_redirect(&source, &response).is_err());
+        }
+        response.status = 302;
+        for location in [
+            "",
+            "//other.example/",
+            "http://example.org/",
+            "https://user@example.org/",
+            "https://example.org:8443/",
+            "javascript:void(0)",
+            "/a\nb",
+            &"x".repeat(8193),
+        ] {
+            response.headers[0].1 = location.into();
+            assert!(form_redirect(&source, &response).is_err());
+        }
+        response.headers = vec![
+            ("Location".into(), "/a".into()),
+            ("location".into(), "/b".into()),
+        ];
+        assert!(form_redirect(&source, &response).is_err());
     }
 
     #[tokio::test]

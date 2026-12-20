@@ -97,8 +97,42 @@ impl Edits {
         let mut url = target(&content.url, action, *post)?;
         let mut body = String::new();
         let mut count = 0;
-        for (i, item) in content.display_list.iter().enumerate() {
-            let Some(field) = item.control.as_deref() else {
+        if content.hidden_fields.len() > MAX_CONTROLS {
+            return None;
+        }
+        let mut hidden = content
+            .hidden_fields
+            .iter()
+            .filter(|h| h.form == submit.form)
+            .peekable();
+        // The final position includes fields following the last visible control.
+        for i in 0..=content.display_list.len() {
+            while let Some(field) = hidden.next_if(|h| h.before == i) {
+                count += 1;
+                if !post
+                    || count > MAX_CONTROLS
+                    || field.name.is_empty()
+                    || field.name.len() > 256
+                    || field.value.len() > MAX_VALUE_BYTES
+                    || field
+                        .name
+                        .chars()
+                        .chain(field.value.chars())
+                        .any(char::is_control)
+                {
+                    return None;
+                }
+                url::form_urlencoded::Serializer::new(&mut body)
+                    .append_pair(&field.name, &field.value);
+                if body.len() > MAX_LINK_BYTES {
+                    return None;
+                }
+            }
+            let Some(field) = content
+                .display_list
+                .get(i)
+                .and_then(|item| item.control.as_deref())
+            else {
                 continue;
             };
             if field.form != submit.form {
@@ -151,6 +185,9 @@ impl Edits {
                     return None;
                 }
             }
+        }
+        if hidden.next().is_some() {
+            return None;
         }
         let post = if *post {
             Some(Post {
@@ -302,6 +339,37 @@ mod tests {
             viewport_width: 640.0,
             enable_scripts: false,
         })
+    }
+
+    #[test]
+    fn post_hidden_fields_are_ordered_redacted_and_scoped() {
+        let content = page(
+            r#"<form method="POST"><input type="hidden" name="other" value="unrelated"></form>
+        <form method="post" action="/login"><input type="hidden" name="csrf" value="synthetic&amp;one">
+        <input name="user" value="a"><input disabled type="hidden" name="skip" value="ignored">
+        <button name="go" value="1">Go</button><input type="HIDDEN" name="csrf" value="second"></form>"#,
+        );
+        assert_eq!(content.display_list.len(), 2);
+        assert!(!format!("{content:?}").contains("synthetic"));
+        assert!(!serde_json::to_string(&content.display_list)
+            .unwrap()
+            .contains("synthetic"));
+        let mut wire: RenderedContent =
+            serde_json::from_slice(&serde_json::to_vec(&content).unwrap()).unwrap();
+        let edits = Edits::default();
+        let submission = edits.submission(&wire, 1).unwrap();
+        assert_eq!(submission.url.as_str(), "https://example.org/login");
+        assert_eq!(
+            submission.post.unwrap().body,
+            "csrf=synthetic%26one&user=a&go=1&csrf=second"
+        );
+        wire.hidden_fields.last_mut().unwrap().before = usize::MAX;
+        assert!(edits.submission(&wire, 1).is_none());
+        let invalid = page(&format!(
+            r#"<form method="post"><button>Submit</button><input type="hidden" name="csrf" value="{}"></form>"#,
+            "x".repeat(MAX_VALUE_BYTES + 1)
+        ));
+        assert!(invalid.display_list.is_empty());
     }
 
     #[test]
