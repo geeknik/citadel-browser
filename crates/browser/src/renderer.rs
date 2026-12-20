@@ -4,6 +4,8 @@
 //! computed layout positions from Taffy and applying CSS styles to Iced widgets.
 //! This brings the DESIGN.md vision to life with proper web page rendering.
 
+mod links;
+
 use crate::app::Message;
 use citadel_parser::dom::{Node, NodeData};
 use citadel_parser::layout::LayoutRect;
@@ -297,7 +299,7 @@ pub struct CitadelRenderer {
     /// Sanitized display list received from the tab's ZKVM isolation boundary.
     /// When present, the host paints THIS (never the raw DOM) — the zero-knowledge
     /// rendering path.
-    zkvm_content: Option<citadel_tabs::RenderedContent>,
+    zkvm_content: Option<(uuid::Uuid, citadel_tabs::RenderedContent)>,
 }
 
 impl CitadelRenderer {
@@ -339,12 +341,28 @@ impl CitadelRenderer {
     /// Install the sanitized display list produced by the tab's ZKVM boundary.
     /// The host renders this instead of the raw DOM — the page bytes never reach
     /// the host renderer.
-    pub fn set_zkvm_content(&mut self, content: citadel_tabs::RenderedContent) {
+    pub fn set_zkvm_content(&mut self, mut content: citadel_tabs::RenderedContent) {
         self.content_size = ContentSize {
             width: content.width,
             height: content.height,
         };
-        self.zkvm_content = Some(content);
+        links::prepare(&mut content);
+        self.zkvm_content = Some((uuid::Uuid::new_v4(), content));
+    }
+
+    pub(crate) fn link_message(&self, index: usize) -> Option<Message> {
+        let (page, content) = self.zkvm_content.as_ref()?;
+        content.display_list.get(index)?.href.as_ref()?;
+        Some(Message::FollowLink { page: *page, index })
+    }
+
+    /// Reject delayed clicks from a different display list, even at the same URL.
+    pub(crate) fn link_target(&self, page: uuid::Uuid, index: usize) -> Option<&str> {
+        let (current, content) = self.zkvm_content.as_ref()?;
+        if *current != page {
+            return None;
+        }
+        content.display_list.get(index)?.href.as_deref()
     }
 
     /// Drop any ZKVM display list (e.g. on navigation / new tab).
@@ -363,7 +381,7 @@ impl CitadelRenderer {
         use citadel_tabs::DisplayKind;
         let mut col = Column::new().spacing(0).padding(16).width(Length::Fill);
 
-        for item in &content.display_list {
+        for (index, item) in content.display_list.iter().enumerate() {
             // CSS top margin (transparent gap above the box).
             if item.margin_top > 0.0 {
                 col = col.push(Space::with_height(Length::Fixed(item.margin_top)));
@@ -382,6 +400,16 @@ impl CitadelRenderer {
                     ..Font::DEFAULT
                 });
             }
+
+            let widget: Element<Message> = if let Some(message) = self.link_message(index) {
+                button(widget)
+                    .padding(0)
+                    .style(theme::Button::Text)
+                    .on_press(message)
+                    .into()
+            } else {
+                widget.into()
+            };
 
             // Wrap in a box with CSS background / border / padding when present.
             let has_box =
@@ -415,7 +443,7 @@ impl CitadelRenderer {
     pub fn zkvm_background(&self) -> Option<Color> {
         self.zkvm_content
             .as_ref()
-            .map(|c| Color::from_rgb8(c.background[0], c.background[1], c.background[2]))
+            .map(|(_, c)| Color::from_rgb8(c.background[0], c.background[1], c.background[2]))
     }
 
     /// Create renderer with performance monitor (TODO: Fix circular import)
@@ -665,7 +693,7 @@ impl CitadelRenderer {
     pub fn render(&self) -> Element<'_, Message> {
         // Zero-knowledge path: if the tab's ZKVM boundary returned a sanitized
         // display list, paint that and nothing else. The raw DOM is never touched.
-        if let Some(content) = &self.zkvm_content {
+        if let Some((_, content)) = &self.zkvm_content {
             return self.render_zkvm_display_list(content);
         }
 

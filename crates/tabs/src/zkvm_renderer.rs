@@ -732,9 +732,16 @@ fn collect_text(handle: &NodeHandle, out: &mut String) {
     }
 }
 
-/// Block schemes that can exfiltrate or execute. Returns `None` (blocked) for them.
+/// Upper bound for a link reference and its resolved navigation URL.
+pub const MAX_LINK_BYTES: usize = 8192;
+
+/// Strip unsafe references before the display list crosses the boundary.
 fn sanitize_href(raw: Option<String>, blocked: &mut usize) -> Option<String> {
     let href = raw?;
+    if href.len() > MAX_LINK_BYTES || href.chars().any(char::is_control) {
+        *blocked = blocked.saturating_add(1);
+        return None;
+    }
     let trimmed = href.trim();
     if trimmed.is_empty() {
         return None;
@@ -928,6 +935,7 @@ fn collect_blocks(
             // A link element becomes a single sanitized link run.
             if tag == "a" {
                 let href = sanitize_href(el.get_attribute("href"), blocked);
+                drop(node);
                 push_link(handle, href, out, ctx);
                 return;
             }
@@ -939,35 +947,43 @@ fn collect_blocks(
             let mut inline = String::new();
 
             for child in node.children() {
-                let Ok(child_node) = child.read() else {
-                    *blocked = blocked.saturating_add(1);
-                    continue;
-                };
-                match &child_node.data {
-                    NodeData::Text(t) => inline.push_str(t),
-                    NodeData::Element(child_el) => {
-                        let child_tag = child_el.local_name().to_ascii_lowercase();
-                        if SKIP_TAGS.contains(&child_tag.as_str()) {
-                            *blocked = blocked.saturating_add(1);
-                            continue;
-                        }
-                        if child_tag == "a" {
-                            flush_inline(&mut inline, out, &style);
-                            let href = sanitize_href(child_el.get_attribute("href"), blocked);
-                            push_link(child, href, out, ctx);
-                        } else if INLINE_TAGS.contains(&child_tag.as_str()) {
-                            collect_text(child, &mut inline);
-                        } else {
-                            // Block-level child: flush the current inline run, then recurse.
-                            flush_inline(&mut inline, out, &style);
-                            drop(child_node);
-                            collect_blocks(child, out, blocked, style.bold, ctx);
-                        }
-                    }
-                    _ => {}
-                }
+                collect_child(child, &mut inline, out, blocked, &style, ctx);
             }
             flush_inline(&mut inline, out, &style);
+        }
+        _ => {}
+    }
+}
+
+/// Keep the enclosing block's style through inline wrappers, but let nested
+/// anchors produce their own sanitized runs instead of flattening them to text.
+fn collect_child(
+    child: &NodeHandle,
+    inline: &mut String,
+    out: &mut Vec<DisplayItem>,
+    blocked: &mut usize,
+    style: &BlockStyle,
+    ctx: &StyleCtx,
+) {
+    let Ok(node) = child.read() else {
+        *blocked = blocked.saturating_add(1);
+        return;
+    };
+    match &node.data {
+        NodeData::Text(t) => inline.push_str(t),
+        NodeData::Element(el) => {
+            let tag = el.local_name().to_ascii_lowercase();
+            if SKIP_TAGS.contains(&tag.as_str()) {
+                *blocked = blocked.saturating_add(1);
+            } else if INLINE_TAGS.contains(&tag.as_str()) {
+                for nested in node.children() {
+                    collect_child(nested, inline, out, blocked, style, ctx);
+                }
+            } else {
+                flush_inline(inline, out, style);
+                drop(node);
+                collect_blocks(child, out, blocked, style.bold, ctx);
+            }
         }
         _ => {}
     }

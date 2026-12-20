@@ -183,17 +183,17 @@ All major components in Citadel use Rust's powerful module system, which provide
 
 ### Platform Support
 
-Citadel Browser is primarily designed for **macOS**, with limited Linux support for unit testing and development purposes.
+Linux and macOS share the Rust workspace and desktop application. Android
+and an installer that detects the host OS are planned.
 
-- **macOS**: Primary platform with full feature support
-- **Linux**: Limited support for development and testing only
+- **Linux** development currently targets Fedora 45. The startup check covers X11 under Xvfb. Native Wayland and page navigation need separate testing.
+- **macOS** remains a desktop target in the same repository.
 
 ### Prerequisites
 
 - Rust and Cargo (latest stable)
-- macOS 11.0+ (Big Sur or newer)
-- Xcode Command Line Tools
-- For Linux development/testing only:
+- macOS 11.0+ (Big Sur or newer) with Xcode Command Line Tools
+- On Linux:
   - pkg-config
   - Fontconfig dev packages (for the iced GUI)
   - (No OpenSSL: TLS is rustls, pure Rust)
@@ -201,16 +201,21 @@ Citadel Browser is primarily designed for **macOS**, with limited Linux support 
 ### Building from Source
 
 ```bash
-git clone https://github.com/yourusername/citadel-browser-rust.git
-cd citadel-browser-rust
-cargo build
+git clone https://github.com/geeknik/citadel-browser.git
+cd citadel-browser
+cargo run --locked -p citadel-browser --bin citadel-browser
 ```
 
 ### Running Tests
 
 ```bash
-cargo test
+cargo test --locked -p citadel-browser
 ```
+
+On Linux, run `scripts/linux-smoke.sh` with Xvfb, xvfb-run, xauth,
+ImageMagick's `import`, and GNU `timeout` installed. It builds the desktop
+binary, waits for the UI to receive the engine initialization event, and
+checks for a nonblank virtual display. It does not save a screenshot.
 
 ### Running Examples
 
@@ -222,7 +227,7 @@ cargo run --example fetch_html
 ## Project Structure
 
 ```
-citadel-browser-rust/
+citadel-browser/
 ├── Cargo.toml             # Workspace configuration
 ├── crates/                # Rust crates
 │   ├── networking/        # Privacy-preserving networking components
