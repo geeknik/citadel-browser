@@ -9,7 +9,7 @@
 use crate::{TabError, TabResult};
 use citadel_parser::css::{ColorValue, LengthValue};
 use citadel_parser::{
-    dom::NodeData, dom::NodeHandle, parse_css, parse_html,
+    dom::NodeData, dom::NodeHandle, html::parse_for_display, parse_css,
     security::SecurityContext as ParserSecurityContext, CitadelStylesheet,
 };
 use citadel_zkvm::{Channel, ChannelMessage};
@@ -49,6 +49,28 @@ pub enum DisplayKind {
     Generic,
 }
 
+/// Only supported GET controls leave isolation. Values here are HTML defaults.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FormControl {
+    pub form: usize,
+    pub name: String,
+    pub value: String,
+    pub required: bool,
+    pub kind: ControlKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum ControlKind {
+    Text,
+    Checkbox { checked: bool },
+    Submit { action: String },
+}
+
+pub const MAX_CONTROLS: usize = 128;
+pub const MAX_VALUE_BYTES: usize = 2048;
+
 /// A single positioned, styled primitive produced by isolated layout.
 ///
 /// This is the *only* representation of page content that leaves the boundary.
@@ -60,6 +82,8 @@ pub struct DisplayItem {
     pub text: String,
     /// Sanitized link target, if this item is a link.
     pub href: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<Box<FormControl>>,
     /// X position in logical pixels.
     pub x: f32,
     /// Y position in logical pixels.
@@ -132,6 +156,8 @@ pub struct RenderedContent {
 /// CSS resolution context threaded through the DOM walk inside the boundary.
 struct StyleCtx<'a> {
     sheet: &'a CitadelStylesheet,
+    form: Option<(usize, &'a str)>,
+    controls: &'a std::cell::Cell<usize>,
     /// Viewport width / height in px, for resolving vw/vh/percent lengths.
     vw: f32,
     vh: f32,
@@ -240,11 +266,7 @@ impl ZkVmRenderer {
                             e
                         ))
                     })?;
-                    log::info!(
-                        "🎨 ZKVM: render_page for {} ({} bytes)",
-                        request.url,
-                        request.html.len()
-                    );
+                    log::info!("Rendering {} bytes in isolation", request.html.len());
                     let rendered = render_in_isolation(&request);
                     log::info!(
                         "✅ ZKVM: produced {} display items, {} elements blocked",
@@ -290,7 +312,7 @@ pub fn render_in_isolation(request: &RenderRequest) -> RenderedContent {
     let vh = vw * 0.75; // No explicit viewport height crosses the boundary; approximate.
     let mut blocked: usize = 0;
 
-    let dom = match parse_html(&request.html, security_context.clone()) {
+    let dom = match parse_for_display(&request.html, security_context.clone()) {
         Ok(dom) => dom,
         Err(e) => {
             log::error!("🚨 ZKVM: HTML parse failed (failing closed): {}", e);
@@ -323,6 +345,8 @@ pub fn render_in_isolation(request: &RenderRequest) -> RenderedContent {
     });
     let ctx = StyleCtx {
         sheet: &sheet,
+        form: None,
+        controls: &std::cell::Cell::new(0),
         vw,
         vh,
     };
@@ -826,6 +850,7 @@ fn flush_inline(inline: &mut String, out: &mut Vec<DisplayItem>, style: &BlockSt
         kind: style.kind,
         text,
         href: None,
+        control: None,
         x: 0.0,
         y: 0.0,
         width: 0.0,
@@ -880,6 +905,7 @@ fn push_link(
         kind: DisplayKind::Link,
         text,
         href,
+        control: None,
         x: 0.0,
         y: 0.0,
         width: 0.0,
@@ -894,6 +920,62 @@ fn push_link(
         margin_top: 4.0,
         margin_bottom: 4.0,
     });
+}
+
+fn control_for(el: &citadel_parser::dom::Element, ctx: &StyleCtx) -> Option<FormControl> {
+    let (form, action) = ctx.form?;
+    if ctx.controls.get() >= MAX_CONTROLS
+        || [
+            "disabled",
+            "readonly",
+            "form",
+            "formaction",
+            "formmethod",
+            "formtarget",
+            "formenctype",
+            "hidden",
+        ]
+        .iter()
+        .any(|attr| el.has_attribute(attr))
+    {
+        return None;
+    }
+    let button = el.local_name().eq_ignore_ascii_case("button");
+    let ty = el
+        .get_attribute("type")
+        .unwrap_or_else(|| if button { "submit" } else { "text" }.into());
+    let kind = match ty.to_ascii_lowercase().as_str() {
+        "text" | "search" if !button => ControlKind::Text,
+        "checkbox" if !button => ControlKind::Checkbox {
+            checked: el.has_attribute("checked"),
+        },
+        "submit" => ControlKind::Submit {
+            action: action.to_owned(),
+        },
+        _ => return None,
+    };
+    let name = el.get_attribute("name").unwrap_or_default();
+    let value = el.get_attribute("value").unwrap_or_else(|| {
+        if matches!(kind, ControlKind::Checkbox { .. }) {
+            "on".into()
+        } else {
+            String::new()
+        }
+    });
+    if name.len() > 256
+        || value.len() > MAX_VALUE_BYTES
+        || name.chars().chain(value.chars()).any(char::is_control)
+    {
+        return None;
+    }
+    ctx.controls.set(ctx.controls.get() + 1);
+    Some(FormControl {
+        form,
+        name,
+        value,
+        required: el.has_attribute("required"),
+        kind,
+    })
 }
 
 /// Walk the DOM, emitting block-level display items in document order.
@@ -931,6 +1013,62 @@ fn collect_blocks(
                 *blocked = blocked.saturating_add(1);
                 return;
             }
+
+            if tag == "input" || tag == "button" {
+                let Some(control) = control_for(el, ctx) else {
+                    return;
+                };
+                let mut label = el.get_attribute("placeholder").unwrap_or_default();
+                if label.len() > 256 {
+                    label.clear();
+                }
+                if matches!(control.kind, ControlKind::Submit { .. }) {
+                    label = control.value.clone();
+                    if tag == "button" {
+                        label.clear();
+                        for child in node.children() {
+                            collect_text(child, &mut label);
+                        }
+                        label = label.chars().take(256).collect();
+                    }
+                    if label.trim().is_empty() {
+                        label = "Submit".into();
+                    }
+                }
+                if label.trim().is_empty() {
+                    label = control.name.clone();
+                }
+                if label.trim().is_empty() {
+                    label = "Input".into();
+                }
+                let style = resolve_block_style(ctx, "p", &[], None, false);
+                flush_inline(&mut label, out, &style);
+                if let Some(item) = out.last_mut() {
+                    item.control = Some(Box::new(control));
+                }
+                return;
+            }
+
+            // Scope controls to their enclosing GET form. Never downgrade a POST.
+            let action;
+            let scoped;
+            let ctx = if tag == "form" || (tag == "fieldset" && el.has_attribute("disabled")) {
+                action = el.get_attribute("action").unwrap_or_default();
+                let enabled = tag == "form"
+                    && ctx.form.is_none()
+                    && el
+                        .get_attribute("method")
+                        .is_none_or(|m| m.eq_ignore_ascii_case("get"))
+                    && (action.is_empty()
+                        || sanitize_href(Some(action.clone()), blocked).is_some());
+                scoped = StyleCtx {
+                    form: enabled.then_some((out.len(), action.as_str())),
+                    ..*ctx
+                };
+                &scoped
+            } else {
+                ctx
+            };
 
             // A link element becomes a single sanitized link run.
             if tag == "a" {

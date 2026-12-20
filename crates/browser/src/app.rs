@@ -50,8 +50,9 @@ pub struct CitadelBrowser {
     loading_states: HashMap<uuid::Uuid, LoadingState>,
     /// Store DOM and stylesheet per tab for renderer state
     tab_render_data: HashMap<uuid::Uuid, (Arc<Dom>, Arc<CitadelStylesheet>)>,
-    /// Per-tab sanitized render output from the ZKVM boundary, so switching tabs
-    /// shows each tab's own content (not the last-rendered tab's).
+    /// Inactive tabs keep their edits separate from serialized display data.
+    background_edits: HashMap<uuid::Uuid, crate::renderer::forms::Edits>,
+    /// Per-tab sanitized render output from the ZKVM boundary.
     tab_rendered: HashMap<uuid::Uuid, citadel_tabs::RenderedContent>,
     /// Per-tab back/forward navigation history.
     tab_history: HashMap<uuid::Uuid, TabHistory>,
@@ -340,6 +341,7 @@ pub enum Message {
         tab_id: uuid::Uuid,
         initial_url: Option<String>,
     },
+    Control(crate::renderer::forms::ControlEvent),
     /// Form interaction messages
     FormInteraction(FormMessage),
     /// Form submission request
@@ -473,6 +475,7 @@ impl Application for CitadelBrowser {
             error_states: HashMap::new(),
             loading_states: HashMap::new(),
             tab_render_data: HashMap::new(),
+            background_edits: HashMap::new(),
             tab_rendered: HashMap::new(),
             tab_history: HashMap::new(),
             history_suppress: false,
@@ -703,8 +706,7 @@ impl Application for CitadelBrowser {
                 match result {
                     Ok(page_data) => {
                         log::info!(
-                            "✅ Page loaded successfully: {}, {} elements, {} bytes",
-                            page_data.title,
+                            "Page loaded: {} elements, {} bytes",
                             page_data.element_count,
                             page_data.size_bytes
                         );
@@ -963,9 +965,13 @@ impl Application for CitadelBrowser {
                 }
             }
 
+            Message::Control(event) => {
+                if let Some(url) = self.renderer.update_control(event) {
+                    return self.update(Message::Navigate(url.into()));
+                }
+                Command::none()
+            }
             Message::FormInteraction(form_message) => {
-                log::info!("📝 Form interaction: {:?}", form_message);
-
                 // Handle form interaction in the renderer
                 self.renderer.handle_form_message(form_message.clone());
 
@@ -979,12 +985,6 @@ impl Application for CitadelBrowser {
             }
 
             Message::FormSubmit(submission) => {
-                log::info!(
-                    "📤 Form submission request: {} -> {}",
-                    submission.form_id,
-                    submission.action
-                );
-
                 // Validate form submission security
                 if !self.validate_form_security(&submission) {
                     log::warn!("🛡️ Form submission blocked for security reasons");
@@ -1384,21 +1384,12 @@ impl CitadelBrowser {
 
     /// Validate form submission security
     fn validate_form_security(&self, submission: &FormSubmission) -> bool {
-        log::info!(
-            "🛡️ Validating form submission security for: {}",
-            submission.action
-        );
-
         // Block submissions to non-HTTPS URLs (except localhost for development)
         if !submission.action.starts_with("https://")
             && !submission.action.starts_with("http://localhost")
             && !submission.action.starts_with("http://127.0.0.1")
             && submission.action != "#"
         {
-            log::warn!(
-                "🛡️ Blocking insecure form submission to: {}",
-                submission.action
-            );
             return false;
         }
 
@@ -1451,6 +1442,10 @@ impl CitadelBrowser {
         if previous == active {
             return;
         }
+        if let Some(id) = previous.filter(|id| self.tab_rendered.contains_key(id)) {
+            self.background_edits
+                .insert(id, std::mem::take(&mut self.renderer.edits));
+        }
         self.renderer.clear_zkvm_content();
         let Some(tab) = self.tabs.iter().find(|tab| tab.is_active) else {
             self.ui.set_address_bar_value(String::new());
@@ -1460,6 +1455,7 @@ impl CitadelBrowser {
         let id = tab.id;
         if let Some(content) = self.tab_rendered.get(&id) {
             self.renderer.set_zkvm_content(content.clone());
+            self.renderer.edits = self.background_edits.remove(&id).unwrap_or_default();
             self.update_scroll_state_for_content(id);
         }
     }
@@ -1639,6 +1635,8 @@ impl CitadelBrowser {
             self.tabs.iter().map(|tab| tab.id).collect();
 
         self.navigations.retain(|id, _| active_tabs.contains(id));
+        self.background_edits
+            .retain(|id, _| active_tabs.contains(id));
         self.tab_rendered.retain(|id, _| active_tabs.contains(id));
         self.tab_history.retain(|id, _| active_tabs.contains(id));
         // Remove render data for closed tabs

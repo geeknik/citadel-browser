@@ -4,6 +4,7 @@
 //! computed layout positions from Taffy and applying CSS styles to Iced widgets.
 //! This brings the DESIGN.md vision to life with proper web page rendering.
 
+pub mod forms;
 mod links;
 
 use crate::app::Message;
@@ -299,6 +300,7 @@ pub struct CitadelRenderer {
     /// Sanitized display list received from the tab's ZKVM isolation boundary.
     /// When present, the host paints THIS (never the raw DOM) — the zero-knowledge
     /// rendering path.
+    pub(crate) edits: forms::Edits,
     zkvm_content: Option<(uuid::Uuid, citadel_tabs::RenderedContent)>,
 }
 
@@ -334,6 +336,7 @@ impl CitadelRenderer {
             last_layout_hash: None,
             frame_batching_enabled: true,
             pending_widget_updates: Vec::new(),
+            edits: forms::Edits::default(),
             zkvm_content: None,
         }
     }
@@ -346,6 +349,7 @@ impl CitadelRenderer {
             width: content.width,
             height: content.height,
         };
+        self.edits = forms::Edits::default();
         links::prepare(&mut content);
         self.zkvm_content = Some((uuid::Uuid::new_v4(), content));
     }
@@ -367,6 +371,7 @@ impl CitadelRenderer {
 
     /// Drop any ZKVM display list (e.g. on navigation / new tab).
     pub fn clear_zkvm_content(&mut self) {
+        self.edits = forms::Edits::default();
         self.zkvm_content = None;
     }
 
@@ -387,6 +392,10 @@ impl CitadelRenderer {
                 col = col.push(Space::with_height(Length::Fixed(item.margin_top)));
             }
 
+            if let Some(control) = item.control.as_deref() {
+                col = col.push(self.control_widget(index, control, &item.text));
+                continue;
+            }
             let color = Color::from_rgb8(item.color[0], item.color[1], item.color[2]);
             let label = match (item.kind, &item.href) {
                 (DisplayKind::Link, Some(href)) => format!("{}  ({})", item.text, href),
@@ -643,31 +652,24 @@ impl CitadelRenderer {
 
     /// Handle form-related messages (placeholder for full implementation)
     pub fn handle_form_message(&mut self, message: FormMessage) {
-        log::info!("📝 Form message received: {:?}", message);
         match message {
             FormMessage::TextInputChanged(element_id, value) => {
-                log::info!("📝 Text input changed: {} = '{}'", element_id, value);
                 self.form_state.input_values.insert(element_id, value);
             }
             FormMessage::CheckboxToggled(element_id, checked) => {
-                log::info!("☑️ Checkbox toggled: {} = {}", element_id, checked);
                 self.form_state.checkbox_states.insert(element_id, checked);
             }
             FormMessage::RadioSelected(group_name, value) => {
-                log::info!("🔘 Radio selected: {} = '{}'", group_name, value);
                 self.form_state.radio_selections.insert(group_name, value);
             }
             FormMessage::SelectChanged(element_id, value) => {
-                log::info!("📋 Select changed: {} = '{}'", element_id, value);
                 self.form_state.select_selections.insert(element_id, value);
             }
             FormMessage::ButtonClicked(element_id) => {
-                log::info!("🔲 Button clicked: {}", element_id);
                 // Handle button click - might trigger form submission
                 self.handle_button_click(&element_id);
             }
             FormMessage::FormSubmitted(form_id) => {
-                log::info!("📤 Form submitted: {}", form_id);
                 self.handle_form_submission(&form_id);
             }
         }

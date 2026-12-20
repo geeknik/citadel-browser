@@ -62,15 +62,9 @@ impl BrowserEngine {
     pub async fn load_page_with_progress(
         &self,
         url: Url,
-        tab_id: uuid::Uuid,
+        _tab_id: uuid::Uuid,
     ) -> Result<ParsedPageData, LoadingError> {
         let start_time = std::time::Instant::now();
-        log::info!(
-            "🌐 Loading page with progress tracking: {} (tab: {})",
-            url,
-            tab_id
-        );
-
         if url.scheme() == "file" {
             let path = url.to_file_path().map_err(|_| LoadingError {
                 error_type: ErrorType::Content,
@@ -137,7 +131,6 @@ impl BrowserEngine {
                 timestamp: std::time::SystemTime::now(),
                 retry_possible: true,
             })?;
-            log::info!("🔒 Upgraded HTTP to HTTPS: {}", https_url);
             https_url
         } else {
             url
@@ -216,8 +209,6 @@ impl BrowserEngine {
 
     /// Load a web page from the given URL (legacy method)
     pub async fn load_page(&self, url: Url) -> Result<String, String> {
-        log::info!("Loading page: {}", url);
-
         // Validate URL scheme
         if url.scheme() != "https" && url.scheme() != "http" {
             return Err(format!("Unsupported URL scheme: {}", url.scheme()));
@@ -229,7 +220,6 @@ impl BrowserEngine {
             https_url
                 .set_scheme("https")
                 .map_err(|_| "Failed to upgrade to HTTPS")?;
-            log::info!("Upgraded HTTP to HTTPS: {}", https_url);
             https_url
         } else {
             url
@@ -310,8 +300,6 @@ impl BrowserEngine {
         ),
         String,
     > {
-        log::info!("🔧 Parsing HTML content for {}: {} bytes", url, html.len());
-
         let mut security_warnings = Vec::new();
 
         // Check for potentially dangerous content
@@ -329,132 +317,12 @@ impl BrowserEngine {
         // Convert security context from citadel-security to citadel-parser format
         let parser_security_context = Arc::new(ParserSecurityContext::new(15)); // 15 max nesting depth
 
-        log::info!(
-            "🔍 Starting HTML parsing for {} ({} bytes)",
-            url,
-            html.len()
-        );
         let dom = parse_html(html, parser_security_context)
             .map_err(|e| format!("HTML parsing failed: {}", e))?;
         log::info!("✅ DOM parsing completed successfully");
 
-        // Debug: Check DOM structure
-        let root = dom.root();
-        let root_node = match root.read() {
-            Ok(node) => node,
-            Err(_) => {
-                log::error!("Failed to acquire read lock on DOM root node");
-                return Err("Failed to acquire read lock on DOM root node".to_string());
-            }
-        };
-        log::info!(
-            "🌳 DOM root type: {:?}, children: {}",
-            root_node.data,
-            root_node.children().len()
-        );
-
-        // Walk through first level of DOM to debug
-        for (i, child_handle) in root_node.children().iter().enumerate() {
-            let child = match child_handle.read() {
-                Ok(node) => node,
-                Err(_) => {
-                    log::warn!("Failed to read child node {}", i);
-                    continue;
-                }
-            };
-            match &child.data {
-                citadel_parser::dom::NodeData::Element(element) => {
-                    log::info!(
-                        "  └─ Child {}: <{}> with {} children",
-                        i,
-                        element.local_name(),
-                        child.children().len()
-                    );
-
-                    if element.local_name() == "html" {
-                        log::info!("    🎯 Found HTML element! Walking its children...");
-                        for (j, html_child) in child.children().iter().enumerate() {
-                            let html_child_node = match html_child.read() {
-                                Ok(node) => node,
-                                Err(_) => {
-                                    log::warn!("Failed to read HTML child node {}", j);
-                                    continue;
-                                }
-                            };
-                            match &html_child_node.data {
-                                citadel_parser::dom::NodeData::Element(he) => {
-                                    log::info!(
-                                        "      HTML child {}: <{}> with {} children",
-                                        j,
-                                        he.local_name(),
-                                        html_child_node.children().len()
-                                    );
-
-                                    if he.local_name() == "body" {
-                                        log::info!("        🎯 Found BODY element! Sample of its children:");
-                                        for (k, body_child) in
-                                            html_child_node.children().iter().take(5).enumerate()
-                                        {
-                                            let body_child_node = match body_child.read() {
-                                                Ok(node) => node,
-                                                Err(_) => {
-                                                    log::warn!(
-                                                        "Failed to read body child node {}",
-                                                        k
-                                                    );
-                                                    continue;
-                                                }
-                                            };
-                                            match &body_child_node.data {
-                                                citadel_parser::dom::NodeData::Element(be) => {
-                                                    log::info!("          Body child {}: <{}> with {} children", k, be.local_name(), body_child_node.children().len());
-                                                }
-                                                citadel_parser::dom::NodeData::Text(t) => {
-                                                    log::info!("          Body child {}: TEXT '{}' ({} chars)", k, t.trim(), t.len());
-                                                }
-                                                _ => {
-                                                    log::info!(
-                                                        "          Body child {}: Other node type",
-                                                        k
-                                                    );
-                                                }
-                                            }
-                                        }
-                                        if html_child_node.children().len() > 5 {
-                                            log::info!(
-                                                "          ... and {} more children",
-                                                html_child_node.children().len() - 5
-                                            );
-                                        }
-                                    }
-                                }
-                                citadel_parser::dom::NodeData::Text(t) => {
-                                    log::info!(
-                                        "      HTML child {}: TEXT '{}' ({} chars)",
-                                        j,
-                                        t.trim(),
-                                        t.len()
-                                    );
-                                }
-                                _ => {
-                                    log::info!("      HTML child {}: Other node type", j);
-                                }
-                            }
-                        }
-                    }
-                }
-                citadel_parser::dom::NodeData::Text(t) => {
-                    log::info!("  └─ Child {}: TEXT '{}' ({} chars)", i, t.trim(), t.len());
-                }
-                _ => {
-                    log::info!("  └─ Child {}: {:?}", i, child.data);
-                }
-            }
-        }
-
         // Extract page title from DOM
         let title = dom.get_title();
-        log::info!("📄 Extracted title: '{}'", title);
         let title = if title.is_empty() {
             // Try to extract from URL as fallback
             if let Ok(parsed_url) = Url::parse(url) {
@@ -469,18 +337,6 @@ impl BrowserEngine {
         // Extract main text content for display from DOM
         let content = dom.get_text_content();
         log::info!("📝 Extracted content: {} characters", content.len());
-
-        // Log a preview of the content for debugging (first 200 chars)
-        if content.len() > 0 {
-            let preview = if content.chars().count() > 200 {
-                format!("{}...", content.chars().take(200).collect::<String>())
-            } else {
-                content.clone()
-            };
-            log::info!("📖 Content preview: {}", preview);
-        } else {
-            log::warn!("⚠️  No content extracted from DOM!");
-        }
 
         // Count elements (more sophisticated)
         let element_count = self.count_elements(html);
@@ -558,8 +414,6 @@ impl BrowserEngine {
         html: &str,
         url: &str,
     ) -> Result<(String, String, usize), String> {
-        log::info!("Parsing HTML content for {}: {} bytes", url, html.len());
-
         // Parse HTML using citadel-parser
         // Convert security context from citadel-security to citadel-parser format
         let parser_security_context = Arc::new(ParserSecurityContext::new(15)); // 15 max nesting depth
@@ -772,19 +626,6 @@ impl BrowserEngine {
                             }
                         }
                     }
-                    // TODO: Handle <link rel="stylesheet"> elements
-                    // This would require making HTTP requests to fetch external stylesheets
-                    else if tag_name == "link" {
-                        if let Some(rel) = element.get_attribute("rel") {
-                            if rel == "stylesheet" {
-                                if let Some(href) = element.get_attribute("href") {
-                                    log::info!("🔗 Found external stylesheet link: {} (not fetched in current implementation)", href);
-                                    // TODO: Fetch external stylesheet
-                                }
-                            }
-                        }
-                    }
-
                     // Recurse through children
                     for child_handle in node.children() {
                         self.extract_css_recursive(child_handle, css_accumulator);
@@ -836,12 +677,6 @@ impl BrowserEngine {
         &self,
         submission: FormSubmission,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        log::info!(
-            "📤 Submitting form to: {} (method: {})",
-            submission.action,
-            submission.method
-        );
-
         // Validate submission action
         if submission.action == "#" {
             log::info!("🔄 Form submission to '#' - no navigation required");
@@ -926,19 +761,6 @@ impl BrowserEngine {
                 return Err(format!("Unsupported form method: {}", submission.method).into());
             }
         }
-
-        // Submit the form using the network layer
-        log::info!("🌐 Sending form request to: {}", target_url);
-
-        // Form submission would be handled by the networking layer
-
-        // Form submission is not wired to the network layer yet (the in-house
-        // client is GET-only); for now, just return the target URL.
-        log::info!("🌐 Form submission prepared for: {}", target_url);
-
-        // For this implementation, return the target URL
-        // In a real implementation, we would execute the request and handle the response
-        log::info!("✅ Form submission would be sent to: {}", target_url);
 
         Ok(target_url.to_string())
     }
