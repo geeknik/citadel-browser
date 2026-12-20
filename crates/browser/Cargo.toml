@@ -24,7 +24,8 @@ urlencoding = "2.1"
 uuid = { version = "1.0", features = ["v4", "serde"] }
 
 # UI framework
-iced = { version = "0.12", features = ["image", "svg", "canvas", "tokio", "advanced"] }
+# Keep Fira Sans and tiny-skia. Iced 0.12 wgpu pulls glyphon with vulnerable lru 0.12.
+iced = { version = "0.12", default-features = false, features = ["fira-sans", "image", "svg", "canvas", "tokio", "advanced"] }
 
 # Date/time handling
 chrono = { version = "0.4", features = ["serde"] }

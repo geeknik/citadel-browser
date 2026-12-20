@@ -20,7 +20,6 @@ aes-gcm = "0.10" # AES-GCM encryption
 
 # Memory and resource management
 region = "3.0"   # Memory page management
-memmap2 = "0.5"  # Memory mapping
 parking_lot = "0.12" # More efficient synchronization primitives
 
 # Serialization
