@@ -69,6 +69,7 @@ const SEC_CH_UA: &str =
 /// the uniform shape) — they are dropped from `extra_headers`, case-insensitively.
 const MANAGED_HEADERS: &[&str] = &[
     "host",
+    "cookie",
     "connection",
     "user-agent",
     "accept",
@@ -84,14 +85,35 @@ const MANAGED_HEADERS: &[&str] = &[
     "sec-ch-ua-platform",
 ];
 
+/// A per-navigation policy. Each HTTPS hop selects its own cookies.
+pub trait CookieSession: Sync {
+    fn header(&self, url: &Url) -> Option<String>;
+    fn receive(&self, url: &Url, headers: &[(String, String)]);
+}
+
+impl CookieSession for () {
+    fn header(&self, _: &Url) -> Option<String> {
+        None
+    }
+    fn receive(&self, _: &Url, _: &[(String, String)]) {}
+}
+
 /// A parsed HTTP response.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HttpResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     /// The URL the response was ultimately served from (after redirects).
     pub final_url: String,
+}
+
+impl std::fmt::Debug for HttpResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpResponse")
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
 }
 
 impl HttpResponse {
@@ -117,9 +139,17 @@ pub async fn fetch(
     url: &Url,
     extra_headers: &[(String, String)],
 ) -> Result<HttpResponse, NetworkError> {
+    fetch_with_session(url, extra_headers, &()).await
+}
+
+pub async fn fetch_with_session(
+    url: &Url,
+    extra_headers: &[(String, String)],
+    session: &dyn CookieSession,
+) -> Result<HttpResponse, NetworkError> {
     let mut current = url.clone();
     for _ in 0..=MAX_REDIRECTS {
-        let resp = request_once(&current, extra_headers, None).await?;
+        let resp = request_once(&current, extra_headers, None, session).await?;
         if (300..400).contains(&resp.status) && resp.status != 304 {
             if let Some(location) = resp.header("location") {
                 let next = current.join(location).map_err(NetworkError::UrlError)?;
@@ -163,6 +193,15 @@ pub async fn post_form(
     url: &Url,
     body: &str,
 ) -> Result<HttpResponse, NetworkError> {
+    post_form_with_session(document, url, body, &()).await
+}
+
+pub async fn post_form_with_session(
+    document: &Url,
+    url: &Url,
+    body: &str,
+    session: &dyn CookieSession,
+) -> Result<HttpResponse, NetworkError> {
     if url.scheme() != "https"
         || document.scheme() != "https"
         || document.origin() != url.origin()
@@ -176,7 +215,7 @@ pub async fn post_form(
             "invalid form submission".into(),
         ));
     }
-    request_once(url, &[], Some(body)).await
+    request_once(url, &[], Some(body), session).await
 }
 
 /// Build the uniform, browser-like request line + header block.
@@ -191,6 +230,7 @@ fn build_request(
     host: &str,
     extra_headers: &[(String, String)],
     form_length: Option<usize>,
+    cookie: Option<&str>,
 ) -> String {
     // Chrome's HTTP/1.1 navigation header order.
     let mut request = String::with_capacity(512);
@@ -236,8 +276,18 @@ fn build_request(
     request.push_str(ACCEPT_LANGUAGE);
     request.push_str("\r\n");
 
+    if let Some(value) = cookie.filter(|v| {
+        !v.is_empty() && v.len() <= 8192 && v.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+    }) {
+        request.push_str("Cookie: ");
+        request.push_str(value);
+        request.push_str("\r\n");
+    }
     for (k, v) in extra_headers {
-        if k.contains(['\r', '\n']) || v.contains(['\r', '\n']) {
+        if k.is_empty()
+            || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || v.contains(['\r', '\n'])
+        {
             continue; // header-injection guard
         }
         if MANAGED_HEADERS.iter().any(|m| k.eq_ignore_ascii_case(m)) {
@@ -257,6 +307,7 @@ async fn request_once(
     url: &Url,
     extra_headers: &[(String, String)],
     body: Option<&str>,
+    session: &dyn CookieSession,
 ) -> Result<HttpResponse, NetworkError> {
     if url.scheme() != "https" {
         return Err(NetworkError::HttpsEnforcementError(format!(
@@ -279,7 +330,6 @@ async fn request_once(
     }
 
     let authority = &url[url::Position::BeforeHost..url::Position::AfterPort];
-    let request = build_request(&target, authority, extra_headers, body.map(str::len));
 
     let raw = tokio::time::timeout(REQUEST_TIMEOUT, async {
         let mut root_store = RootCertStore::empty();
@@ -293,6 +343,15 @@ async fn request_once(
 
         let tcp = TcpStream::connect((host, port)).await?;
         let mut tls = connector.connect(server_name, tcp).await?;
+        // Select after the handshake so expiration and tab closure are observed.
+        let cookie = session.header(url);
+        let request = build_request(
+            &target,
+            authority,
+            extra_headers,
+            body.map(str::len),
+            cookie.as_deref(),
+        );
         tls.write_all(request.as_bytes()).await?;
         if let Some(body) = body {
             tls.write_all(body.as_bytes()).await?;
@@ -315,13 +374,20 @@ async fn request_once(
     .await
     .map_err(|_| NetworkError::TimeoutError(REQUEST_TIMEOUT))??;
 
-    parse_response(&raw, url.as_str())
+    let response = parse_response(&raw, url.as_str())?;
+    session.receive(url, &response.headers);
+    Ok(response)
 }
 
 /// Parse a raw HTTP/1.1 response into status, headers, and (de-chunked) body.
 fn parse_response(raw: &[u8], final_url: &str) -> Result<HttpResponse, NetworkError> {
     let sep = find_subslice(raw, b"\r\n\r\n")
         .ok_or_else(|| NetworkError::ResourceError("malformed response (no header end)".into()))?;
+    if sep > 65536 {
+        return Err(NetworkError::ResourceError(
+            "response headers too large".into(),
+        ));
+    }
     let head = String::from_utf8_lossy(raw.get(..sep).unwrap_or(&[]));
     let body_start = sep.saturating_add(4);
 
@@ -333,9 +399,23 @@ fn parse_response(raw: &[u8], final_url: &str) -> Result<HttpResponse, NetworkEr
 
     let mut headers = Vec::new();
     for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            headers.push((k.trim().to_string(), v.trim().to_string()));
+        let Some((k, v)) = line.split_once(':') else {
+            return Err(NetworkError::ResourceError(
+                "malformed response header".into(),
+            ));
+        };
+        if headers.len() >= 256
+            || k.is_empty()
+            || !k
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+            || v.bytes().any(|b| b.is_ascii_control() && b != b'\t')
+        {
+            return Err(NetworkError::ResourceError(
+                "invalid response headers".into(),
+            ));
         }
+        headers.push((k.to_owned(), v.trim_matches([' ', '\t']).to_owned()));
     }
 
     let raw_body = raw.get(body_start..).unwrap_or(&[]);
@@ -469,7 +549,7 @@ mod tests {
 
     #[test]
     fn post_headers_use_exact_length_and_origin() {
-        let request = build_request("/login", "example.org:8443", &[], Some(12));
+        let request = build_request("/login", "example.org:8443", &[], Some(12), None);
         assert!(request.starts_with("POST /login HTTP/1.1\r\nHost: example.org:8443\r\n"));
         assert!(request.contains("\r\nOrigin: https://example.org:8443\r\n"));
         assert!(request.contains(
@@ -512,8 +592,45 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_or_oversized_cookie_headers_are_rejected() {
+        for line in [
+            " Set-Cookie: x=1",
+            "Set-Cookie : x=1",
+            "Set-Cookie: x=1\nSecure",
+            &"X".repeat(65536),
+        ] {
+            let raw = format!("HTTP/1.1 200 OK\r\n{line}\r\n\r\n");
+            assert!(parse_response(raw.as_bytes(), "https://example.org/").is_err());
+        }
+    }
+
+    #[test]
+    fn only_the_session_can_supply_cookies() {
+        let extra = [
+            ("CoOkIe".into(), "wrong=1".into()),
+            ("Cookie ".into(), "wrong=2".into()),
+        ];
+        for length in [None, Some(0)] {
+            let request = build_request("/", "example.org", &extra, length, Some("a=1; b=2"));
+            assert!(!request.contains("wrong"));
+            assert_eq!(request.matches("\r\nCookie: a=1; b=2\r\n").count(), 1);
+            assert!(
+                !build_request("/", "example.org", &extra, length, Some("x=1\r\ny: z"))
+                    .contains("Cookie")
+            );
+        }
+        let response = parse_response(
+            b"HTTP/1.1 302 Found\r\nSet-Cookie: private=1\r\nSet-Cookie: other=2\r\n\r\n",
+            "https://example.org/",
+        )
+        .unwrap();
+        assert_eq!(response.headers.len(), 2);
+        assert!(!format!("{response:?}").contains("private"));
+    }
+
+    #[test]
     fn request_is_a_uniform_browser_shape() {
-        let req = build_request("/", "example.com", &[], None);
+        let req = build_request("/", "example.com", &[], None, None);
         assert!(req.starts_with("GET / HTTP/1.1\r\nHost: example.com\r\n"));
         assert!(req.contains(&format!("\r\nUser-Agent: {USER_AGENT}\r\n")));
         assert!(req.contains("\r\nAccept: text/html,"));
@@ -544,7 +661,7 @@ mod tests {
             ("X-Test".to_string(), "ok".to_string()),
             ("X-Inject".to_string(), "a\r\nEvil: 1".to_string()),
         ];
-        let req = build_request("/", "h", &extra, None);
+        let req = build_request("/", "h", &extra, None, None);
         // Managed identity headers are not overridable.
         assert!(!req.contains("EvilBot"));
         assert_eq!(req.matches("\r\nUser-Agent:").count(), 1);

@@ -14,9 +14,12 @@ use citadel_security::SecurityContext;
 use crate::app::{ErrorType, LoadingError, ParsedPageData};
 use crate::renderer::FormSubmission;
 
+pub(crate) mod session;
+
 /// Browser engine responsible for loading and processing web pages
 #[derive(Debug, Clone)]
 pub struct BrowserEngine {
+    pub(crate) cookies: session::Navigation,
     /// Async runtime for network operations
     #[allow(dead_code)] // Will be used when implementing async operations
     runtime: Arc<Runtime>,
@@ -40,6 +43,7 @@ impl BrowserEngine {
         let dns_resolver = Arc::new(CitadelDnsResolver::new().await?);
 
         Ok(Self {
+            cookies: session::Navigation::default(),
             runtime,
             network_config,
             security_context,
@@ -190,9 +194,10 @@ impl BrowserEngine {
             timestamp: std::time::SystemTime::now(),
             retry_possible: false,
         };
-        let response = citadel_networking::http::post_form(document, action, body)
-            .await
-            .map_err(|_| failure())?;
+        let response =
+            citadel_networking::http::post_form_with_session(document, action, body, &self.cookies)
+                .await
+                .map_err(|_| failure())?;
         if !(200..300).contains(&response.status) {
             return Err(failure());
         }
@@ -311,9 +316,10 @@ impl BrowserEngine {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
 
-        let response = citadel_networking::https_fetch(request.url(), &headers)
-            .await
-            .map_err(|e| format!("HTTP request failed: {e}"))?;
+        let response =
+            citadel_networking::http::fetch_with_session(request.url(), &headers, &self.cookies)
+                .await
+                .map_err(|e| format!("HTTP request failed: {e}"))?;
 
         if !(200..300).contains(&response.status) {
             return Err(format!("HTTP error: status {}", response.status));

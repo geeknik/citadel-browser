@@ -39,6 +39,7 @@ pub struct CitadelBrowser {
     tabs: Vec<citadel_tabs::TabState>,
     /// Only the latest navigation in a live tab may publish a result.
     navigations: HashMap<uuid::Uuid, uuid::Uuid>,
+    sessions: HashMap<uuid::Uuid, crate::engine::session::TabSession>,
     /// Network configuration for privacy
     network_config: NetworkConfig,
     /// Security context for all operations
@@ -470,6 +471,7 @@ impl Application for CitadelBrowser {
             tab_manager,
             tabs: Vec::new(),
             navigations: HashMap::new(),
+            sessions: HashMap::new(),
             network_config: network_config.clone(),
             security_context: security_context.clone(),
             error_states: HashMap::new(),
@@ -657,10 +659,17 @@ impl Application for CitadelBrowser {
                             };
 
                             // Start the page loading process
-                            let Some(engine) = self.engine.clone() else {
+                            let Some(mut engine) = self.engine.clone() else {
                                 log::error!("Browser engine not available for page loading");
                                 return Command::none();
                             };
+                            if self.network_config.privacy_level != PrivacyLevel::Maximum {
+                                engine.cookies = self
+                                    .sessions
+                                    .entry(tab_id)
+                                    .or_default()
+                                    .begin(navigation, &url);
+                            }
                             return Command::batch([
                                 Command::perform(
                                     tab_manager.queue_content(tab_id, loading_content),
@@ -848,6 +857,9 @@ impl Application for CitadelBrowser {
             Message::UpdatePrivacy(level) => {
                 log::info!("🔒 Updating privacy level to: {:?}", level);
                 self.network_config.privacy_level = level;
+                if level == PrivacyLevel::Maximum {
+                    self.sessions.clear();
+                }
 
                 // TODO: Update engine configuration and reload if necessary
                 Command::none()
@@ -933,7 +945,9 @@ impl Application for CitadelBrowser {
             Message::StopLoading(tab_id) => {
                 log::info!("⏹️ Stopping loading for tab: {}", tab_id);
 
-                // Clear loading state
+                if let Some(session) = self.sessions.get(&tab_id) {
+                    session.stop();
+                }
                 self.loading_states.remove(&tab_id);
 
                 self.navigations.remove(&tab_id);
@@ -1658,6 +1672,7 @@ impl CitadelBrowser {
             self.tabs.iter().map(|tab| tab.id).collect();
 
         self.navigations.retain(|id, _| active_tabs.contains(id));
+        self.sessions.retain(|id, _| active_tabs.contains(id));
         self.background_edits
             .retain(|id, _| active_tabs.contains(id));
         self.tab_rendered.retain(|id, _| active_tabs.contains(id));

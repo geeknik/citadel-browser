@@ -225,3 +225,41 @@ fn switching_tabs_discards_password_and_invalidates_pending_events() {
         assert_eq!(app.ui.address_bar_value(), target);
     });
 }
+
+#[test]
+fn session_lifetime_follows_tab_closure_and_maximum_privacy() {
+    use citadel_networking::http::CookieSession;
+
+    let runtime = Arc::new(Runtime::new().unwrap());
+    runtime.block_on(async {
+        let (mut app, _) = CitadelBrowser::new(runtime.clone());
+        app.engine = Some(
+            BrowserEngine::new(
+                runtime.clone(),
+                app.network_config.clone(),
+                app.security_context.clone(),
+            )
+            .await
+            .unwrap(),
+        );
+        let url = Url::parse("https://example.org/").unwrap();
+        let first = open(&mut app).await;
+        let _ = app.update(Message::Navigate(url.to_string()));
+        let a = app.sessions[&first].begin(app.navigations[&first], &url);
+        a.receive(&url, &[("Set-Cookie".into(), "theme=light; Secure".into())]);
+        let second = open(&mut app).await;
+        let _ = app.update(Message::Navigate(url.to_string()));
+        let b = app.sessions[&second].begin(app.navigations[&second], &url);
+        assert!(b.header(&url).is_none());
+        b.receive(&url, &[("Set-Cookie".into(), "theme=dark; Secure".into())]);
+        assert_eq!(b.header(&url).as_deref(), Some("theme=dark"));
+        app.tab_manager.close_tab(second).await.unwrap();
+        let _ = app.update(Message::TabsChanged(true));
+        assert!(b.header(&url).is_none());
+        assert_eq!(a.header(&url).as_deref(), Some("theme=light"));
+        let _ = app.update(Message::UpdatePrivacy(PrivacyLevel::Maximum));
+        assert!(a.header(&url).is_none());
+        let _ = app.update(Message::Navigate(url.to_string()));
+        assert!(app.sessions.is_empty());
+    });
+}
