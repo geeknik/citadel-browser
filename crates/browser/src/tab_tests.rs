@@ -184,3 +184,44 @@ fn relative_link_uses_document_base_and_active_tab_history() {
         assert_eq!(app.tab_history[&id].entries, [source, target]);
     });
 }
+
+#[test]
+fn switching_tabs_discards_password_and_invalidates_pending_events() {
+    let runtime = Arc::new(Runtime::new().unwrap());
+    runtime.block_on(async {
+        let (mut app, _) = CitadelBrowser::new(runtime.clone());
+        let id = open(&mut app).await;
+        app.engine = Some(BrowserEngine::new(
+            runtime.clone(), app.network_config.clone(), app.security_context.clone()
+        ).await.unwrap());
+        let source = "https://example.org/start";
+        let target = "https://example.org/save";
+        app.tab_history.entry(id).or_default().record(source.into());
+        let (_, rendered) = CitadelBrowser::render_via_zkvm(
+            id, source.into(),
+            r#"<form method="post" action="/save"><input name="user" required><input type="password" name="p" required><button>Go</button></form>"#.into(),
+            640.0
+        ).await;
+        let navigation = Uuid::new_v4();
+        app.navigations.insert(id, navigation);
+        let _ = app.update(Message::ZkVmRendered(id, navigation, rendered));
+        let _ = app.update(app.renderer.test_control(0, Some("one")));
+        let stale = app.renderer.test_control(1, Some("synthetic"));
+        let _ = app.update(stale.clone());
+        let click = app.renderer.test_control(2, None);
+        let second = open(&mut app).await;
+        app.tab_manager.close_tab(second).await.unwrap();
+        let _ = app.update(Message::TabsChanged(true));
+        assert_eq!(app.get_active_tab_id(), Some(id));
+        let _ = app.update(stale);
+        let _ = app.update(app.renderer.test_control(2, None));
+        assert_eq!(app.tab_history[&id].entries, [source]);
+        let _ = app.update(app.renderer.test_control(1, Some("fresh")));
+        let _ = app.update(click);
+        assert_eq!(app.tab_history[&id].entries, [source]);
+        // Drop the network command. Only the action may reach history or the address bar.
+        let _ = app.update(app.renderer.test_control(2, None));
+        assert_eq!(app.tab_history[&id].entries, [source, target]);
+        assert_eq!(app.ui.address_bar_value(), target);
+    });
+}

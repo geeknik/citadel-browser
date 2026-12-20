@@ -49,7 +49,7 @@ pub enum DisplayKind {
     Generic,
 }
 
-/// Only supported GET controls leave isolation. Values here are HTML defaults.
+/// Only supported form controls leave isolation. Values here are HTML defaults.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FormControl {
@@ -65,7 +65,8 @@ pub struct FormControl {
 pub enum ControlKind {
     Text,
     Checkbox { checked: bool },
-    Submit { action: String },
+    Password,
+    Submit { action: String, post: bool },
 }
 
 pub const MAX_CONTROLS: usize = 128;
@@ -156,7 +157,7 @@ pub struct RenderedContent {
 /// CSS resolution context threaded through the DOM walk inside the boundary.
 struct StyleCtx<'a> {
     sheet: &'a CitadelStylesheet,
-    form: Option<(usize, &'a str)>,
+    form: Option<(usize, &'a str, bool)>,
     controls: &'a std::cell::Cell<usize>,
     /// Viewport width / height in px, for resolving vw/vh/percent lengths.
     vw: f32,
@@ -923,7 +924,7 @@ fn push_link(
 }
 
 fn control_for(el: &citadel_parser::dom::Element, ctx: &StyleCtx) -> Option<FormControl> {
-    let (form, action) = ctx.form?;
+    let (form, action, post) = ctx.form?;
     if ctx.controls.get() >= MAX_CONTROLS
         || [
             "disabled",
@@ -946,11 +947,13 @@ fn control_for(el: &citadel_parser::dom::Element, ctx: &StyleCtx) -> Option<Form
         .unwrap_or_else(|| if button { "submit" } else { "text" }.into());
     let kind = match ty.to_ascii_lowercase().as_str() {
         "text" | "search" if !button => ControlKind::Text,
+        "password" if !button && post => ControlKind::Password,
         "checkbox" if !button => ControlKind::Checkbox {
             checked: el.has_attribute("checked"),
         },
         "submit" => ControlKind::Submit {
             action: action.to_owned(),
+            post,
         },
         _ => return None,
     };
@@ -1049,20 +1052,27 @@ fn collect_blocks(
                 return;
             }
 
-            // Scope controls to their enclosing GET form. Never downgrade a POST.
+            // Scope controls to their enclosing form. Never downgrade a POST.
             let action;
             let scoped;
             let ctx = if tag == "form" || (tag == "fieldset" && el.has_attribute("disabled")) {
                 action = el.get_attribute("action").unwrap_or_default();
+                let method = el.get_attribute("method").unwrap_or_else(|| "get".into());
+                let post = method.eq_ignore_ascii_case("post");
                 let enabled = tag == "form"
                     && ctx.form.is_none()
+                    && (method.eq_ignore_ascii_case("get") || post)
                     && el
-                        .get_attribute("method")
-                        .is_none_or(|m| m.eq_ignore_ascii_case("get"))
+                        .get_attribute("target")
+                        .is_none_or(|t| t.is_empty() || t.eq_ignore_ascii_case("_self"))
+                    && (!post
+                        || el.get_attribute("enctype").is_none_or(|e| {
+                            e.eq_ignore_ascii_case("application/x-www-form-urlencoded")
+                        }))
                     && (action.is_empty()
                         || sanitize_href(Some(action.clone()), blocked).is_some());
                 scoped = StyleCtx {
-                    form: enabled.then_some((out.len(), action.as_str())),
+                    form: enabled.then_some((out.len(), action.as_str(), post)),
                     ..*ctx
                 };
                 &scoped

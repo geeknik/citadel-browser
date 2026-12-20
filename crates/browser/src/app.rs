@@ -581,7 +581,21 @@ impl Application for CitadelBrowser {
                 self.update(Message::Navigate(target.to_owned()))
             }
 
-            Message::Navigate(url_str) => {
+            Message::Navigate(_) | Message::Control(_) => {
+                // Keep POST bodies local to this one load, outside cloneable messages.
+                let (url_str, post) = match message {
+                    Message::Navigate(url) => (url, None),
+                    Message::Control(event) => {
+                        let Some(submission) = self.renderer.update_control(event) else {
+                            return Command::none();
+                        };
+                        if self.get_active_tab_id().is_none() {
+                            return Command::none();
+                        }
+                        (submission.url.into(), submission.post)
+                    }
+                    _ => return Command::none(),
+                };
                 // Check if engine is initialized
                 if self.engine.is_none() {
                     log::warn!("⚠️ Engine not yet initialized, cannot navigate");
@@ -654,7 +668,22 @@ impl Application for CitadelBrowser {
                                 ),
                                 // Start loading the page
                                 Command::perform(
-                                    async move { engine.load_page_with_progress(url, tab_id).await },
+                                    async move {
+                                        match post {
+                                            Some(post) => {
+                                                engine
+                                                    .post_form_page(
+                                                        &post.document,
+                                                        &url,
+                                                        &post.body,
+                                                    )
+                                                    .await
+                                            }
+                                            None => {
+                                                engine.load_page_with_progress(url, tab_id).await
+                                            }
+                                        }
+                                    },
                                     move |result| Message::PageLoaded(tab_id, navigation, result),
                                 ),
                             ]);
@@ -965,12 +994,6 @@ impl Application for CitadelBrowser {
                 }
             }
 
-            Message::Control(event) => {
-                if let Some(url) = self.renderer.update_control(event) {
-                    return self.update(Message::Navigate(url.into()));
-                }
-                Command::none()
-            }
             Message::FormInteraction(form_message) => {
                 // Handle form interaction in the renderer
                 self.renderer.handle_form_message(form_message.clone());
@@ -1444,7 +1467,7 @@ impl CitadelBrowser {
         }
         if let Some(id) = previous.filter(|id| self.tab_rendered.contains_key(id)) {
             self.background_edits
-                .insert(id, std::mem::take(&mut self.renderer.edits));
+                .insert(id, self.renderer.edits.take_for_background());
         }
         self.renderer.clear_zkvm_content();
         let Some(tab) = self.tabs.iter().find(|tab| tab.is_active) else {
