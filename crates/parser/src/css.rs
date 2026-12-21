@@ -511,7 +511,6 @@ impl CitadelCssParser {
     }
 
     /// Simple declaration parser
-    #[allow(dead_code)] // Will be used when implementing fallback CSS parsing
     fn parse_declarations_simple(&self, declarations_str: &str) -> ParserResult<Vec<Declaration>> {
         let mut declarations = Vec::new();
 
@@ -624,75 +623,6 @@ impl CitadelCssParser {
         Err(ParserError::CssError(
             "Unexpected end of input while parsing rule".to_string(),
         ))
-    }
-
-    /// Parse CSS declarations
-    fn parse_declarations(&self, parser: &mut CssParserImpl) -> ParserResult<Vec<Declaration>> {
-        let mut declarations = Vec::new();
-
-        while !parser.is_exhausted() {
-            // Skip whitespace
-            if parser.expect_whitespace().is_ok() {
-                continue;
-            }
-
-            if let Ok(property) = parser.expect_ident() {
-                let property = property.to_string();
-
-                // Expect colon
-                if parser.expect_colon().is_err() {
-                    continue;
-                }
-
-                // Parse value
-                let mut value = String::new();
-                let mut important = false;
-
-                while !parser.is_exhausted() {
-                    match parser.next() {
-                        Ok(Token::Semicolon) => break,
-                        Ok(Token::Delim('!')) => {
-                            if let Ok(ident) = parser.expect_ident() {
-                                if ident.eq_ignore_ascii_case("important") {
-                                    important = true;
-                                }
-                            }
-                        }
-                        Ok(token) => {
-                            if !value.is_empty() {
-                                value.push(' ');
-                            }
-                            value.push_str(&token.to_css_string());
-                        }
-                        Err(_) => break,
-                    }
-                }
-
-                // Security validation
-                if self.is_dangerous_property_value(&property, &value) {
-                    self.metrics.increment_sanitizations();
-                    tracing::warn!("Blocked unsafe CSS declaration");
-                    continue;
-                }
-
-                declarations.push(Declaration {
-                    property,
-                    value: value.trim().to_string(),
-                    important,
-                });
-
-                self.metrics.increment_attributes();
-            } else {
-                // Skip to next declaration
-                while !parser.is_exhausted() {
-                    if matches!(parser.next(), Ok(Token::Semicolon)) {
-                        break;
-                    }
-                }
-            }
-        }
-
-        Ok(declarations)
     }
 
     /// Skip to the next CSS rule after an error
