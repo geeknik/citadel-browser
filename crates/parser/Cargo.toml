@@ -11,19 +11,15 @@ license = { workspace = true }
 # Core parsing dependencies
 html5ever = "0.27.0"  # Updated to latest version
 cssparser = "0.34"    # CSS parsing - updated to latest
-selectors = "0.26"    # CSS selector matching - updated
 markup5ever = "0.12"  # Shared types between html5ever and xml5ever
 string_cache = "0.8"  # String interning for efficient DOM operations
 lazy_static = "1.4"   # For static resources
 
 # Servo rendering components (macOS optimized) - simplified approach
 taffy = "0.5"             # Modern layout engine (Servo's layout 2020)
-euclid = "0.22"           # Geometric primitives for rendering
-app_units = "0.7"         # Application units for measurements
 
 # Error handling
 thiserror = { workspace = true }
-anyhow = "1.0"
 
 # Async support
 tokio = { version = "1.0", features = ["full"] }
@@ -60,8 +56,6 @@ url = { workspace = true }
 citadel-security = { path = "../security" }
 
 [dev-dependencies]
-tokio-test = "0.4"
-pretty_assertions = "1.0"
 # rendering_audit example fetches via the in-house client (no reqwest/native-tls).
 # Dev-only dependency on networking (acyclic: networking does not depend on parser).
 citadel-networking = { path = "../networking" }

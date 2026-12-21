@@ -41,9 +41,6 @@ citadel-zkvm = { path = "../zkvm" }
 # ring = "0.16"
 # rand = "0.8"
 
-[dev-dependencies]
-tokio-test = "0.4"
-
 [features]
 default = []
 
