@@ -22,6 +22,107 @@ use citadel_security::{
 };
 use citadel_tabs::{PageContent, SendSafeTabManager as TabManager, TabType};
 
+#[cfg(target_os = "linux")]
+pub(crate) const IMAGE_EDGE: u32 = 1024;
+
+#[cfg(target_os = "linux")]
+pub(crate) fn pixel_bytes(w: u32, h: u32) -> Option<usize> {
+    if !(1..=IMAGE_EDGE).contains(&w) || !(1..=IMAGE_EDGE).contains(&h) {
+        return None;
+    }
+    Some((w * h * 4) as usize)
+}
+
+#[cfg(target_os = "linux")]
+async fn isolated_image(document: &Url, src: &str) -> Option<(u32, u32, Arc<[u8]>)> {
+    use std::process::Stdio;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Bound simultaneous network and decoder work across all tabs.
+    static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let _permit = WORKERS.acquire().await.ok()?;
+    let body = citadel_networking::http::fetch_image(document, src).await?;
+    let mut child = tokio::process::Command::new("/usr/bin/bwrap")
+        .env_clear()
+        .args([
+            "--unshare-all",
+            "--die-with-parent",
+            "--new-session",
+            "--cap-drop",
+            "ALL",
+            "--ro-bind",
+            "/lib64",
+            "/lib64",
+            "--ro-bind",
+            "/lib",
+            "/lib",
+            "--ro-bind",
+            "/usr/bin/prlimit",
+            "/limit",
+            "--ro-bind",
+        ])
+        .arg(std::env::current_exe().ok()?)
+        .args([
+            "/decoder",
+            "/limit",
+            "--as=268435456",
+            "--cpu=2",
+            "--core=0",
+            "/decoder",
+            "--decode-image",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    child.stdin.take()?.write_all(&body).await.ok()?;
+    // Treat worker output as untrusted. Never collect unbounded stdout.
+    let mut out = child.stdout.take()?;
+    let w = out.read_u32_le().await.ok()?;
+    let h = out.read_u32_le().await.ok()?;
+    let len = pixel_bytes(w, h)?;
+    let mut pixels = vec![0; len];
+    out.read_exact(&mut pixels).await.ok()?;
+    if out.read(&mut [0]).await.ok()? != 0 || !child.wait().await.ok()?.success() {
+        return None;
+    }
+    Some((w, h, pixels.into()))
+}
+
+#[cfg(target_os = "linux")]
+async fn load_images(content: &mut citadel_tabs::RenderedContent) {
+    use citadel_tabs::zkvm_renderer::MAX_IMAGES;
+    let Ok(document) = Url::parse(&content.url) else {
+        return;
+    };
+    if content.images.len() > MAX_IMAGES {
+        return;
+    }
+    let mut pending = tokio::task::JoinSet::new();
+    for (i, slot) in content.images.iter().enumerate() {
+        if slot.index >= content.display_list.len()
+            || content.images[..i].iter().any(|prev| prev.src == slot.src)
+        {
+            continue;
+        }
+        let (document, src) = (document.clone(), slot.src.clone());
+        pending.spawn(async move { (i, isolated_image(&document, &src).await) });
+    }
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
+    while let Ok(Some(result)) = tokio::time::timeout_at(deadline, pending.join_next()).await {
+        if let Ok((i, Some(image))) = result {
+            let src = content.images[i].src.clone();
+            for slot in &mut content.images {
+                if slot.src == src {
+                    slot.rgba = Some(image.clone());
+                }
+            }
+        }
+    }
+}
+
 /// Main Citadel Browser application
 pub struct CitadelBrowser {
     /// Async runtime for network operations
@@ -35,6 +136,11 @@ pub struct CitadelBrowser {
     renderer: CitadelRenderer,
     /// Tab management with ZKVM isolation
     tab_manager: Arc<TabManager>,
+    /// One acknowledged snapshot for the toolbar, page, tab strip and window title.
+    tabs: Vec<citadel_tabs::TabState>,
+    /// Only the latest navigation in a live tab may publish a result.
+    navigations: HashMap<uuid::Uuid, uuid::Uuid>,
+    sessions: HashMap<uuid::Uuid, crate::engine::session::TabSession>,
     /// Network configuration for privacy
     network_config: NetworkConfig,
     /// Security context for all operations
@@ -46,8 +152,9 @@ pub struct CitadelBrowser {
     loading_states: HashMap<uuid::Uuid, LoadingState>,
     /// Store DOM and stylesheet per tab for renderer state
     tab_render_data: HashMap<uuid::Uuid, (Arc<Dom>, Arc<CitadelStylesheet>)>,
-    /// Per-tab sanitized render output from the ZKVM boundary, so switching tabs
-    /// shows each tab's own content (not the last-rendered tab's).
+    /// Inactive tabs keep their edits separate from serialized display data.
+    background_edits: HashMap<uuid::Uuid, crate::renderer::forms::Edits>,
+    /// Per-tab sanitized render output from the ZKVM boundary.
     tab_rendered: HashMap<uuid::Uuid, citadel_tabs::RenderedContent>,
     /// Per-tab back/forward navigation history.
     tab_history: HashMap<uuid::Uuid, TabHistory>,
@@ -93,6 +200,12 @@ impl TabHistory {
         self.entries.truncate(keep);
         self.entries.push(url);
         self.current = self.entries.len().saturating_sub(1);
+    }
+
+    fn resolve_current(&mut self, final_url: &str) {
+        if let Some(entry) = self.entries.get_mut(self.current) {
+            final_url.clone_into(entry);
+        }
     }
 
     fn can_back(&self) -> bool {
@@ -291,8 +404,13 @@ pub enum Message {
     UI(UIMessage),
     /// Navigate to a URL with enhanced error handling
     Navigate(String),
+    /// A click identifies a visible item, never an arbitrary address-bar input.
+    FollowLink {
+        page: uuid::Uuid,
+        index: usize,
+    },
     /// Page loading completed with detailed result
-    PageLoaded(uuid::Uuid, Result<ParsedPageData, LoadingError>),
+    PageLoaded(uuid::Uuid, uuid::Uuid, Result<ParsedPageData, LoadingError>),
     /// Create a new tab with specific configuration
     NewTab {
         tab_type: TabType,
@@ -308,8 +426,8 @@ pub enum Message {
     EngineInitialized(BrowserEngine),
     /// Initialization error with detailed context
     InitializationError(String),
-    /// Loading state update for user feedback
-    LoadingStateUpdate(uuid::Uuid, LoadingState),
+    /// The actor has processed a tab or content change.
+    TabsChanged(bool),
     /// Clear error state for a tab
     ClearError(uuid::Uuid),
     /// Refresh current tab
@@ -321,12 +439,17 @@ pub enum Message {
     /// Stop loading current tab
     StopLoading(uuid::Uuid),
     /// A tab's ZKVM boundary returned a sanitized display list (or None on failure).
-    ZkVmRendered(uuid::Uuid, Option<citadel_tabs::RenderedContent>),
+    ZkVmRendered(
+        uuid::Uuid,
+        uuid::Uuid,
+        Option<citadel_tabs::RenderedContent>,
+    ),
     /// Tab opened, need to setup channel
     TabOpened {
         tab_id: uuid::Uuid,
         initial_url: Option<String>,
     },
+    Control(crate::renderer::forms::ControlEvent),
     /// Form interaction messages
     FormInteraction(FormMessage),
     /// Form submission request
@@ -395,7 +518,7 @@ pub enum ErrorType {
 }
 
 /// Structured page data from the engine
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ParsedPageData {
     pub title: String,
     pub content: String,
@@ -411,6 +534,16 @@ pub struct ParsedPageData {
     /// The raw, untrusted HTML bytes — handed to the tab's ZKVM boundary for
     /// isolated parsing/layout. The host never parses these for display.
     pub raw_html: String,
+    pub allow_external_css: bool,
+}
+
+// Raw HTML may contain hidden CSRF tokens and other private data.
+impl std::fmt::Debug for ParsedPageData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParsedPageData")
+            .field("size_bytes", &self.size_bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Application for CitadelBrowser {
@@ -453,11 +586,15 @@ impl Application for CitadelBrowser {
             ui,
             renderer,
             tab_manager,
+            tabs: Vec::new(),
+            navigations: HashMap::new(),
+            sessions: HashMap::new(),
             network_config: network_config.clone(),
             security_context: security_context.clone(),
             error_states: HashMap::new(),
             loading_states: HashMap::new(),
             tab_render_data: HashMap::new(),
+            background_edits: HashMap::new(),
             tab_rendered: HashMap::new(),
             tab_history: HashMap::new(),
             history_suppress: false,
@@ -495,7 +632,7 @@ impl Application for CitadelBrowser {
         let base_title = format!("Citadel Browser v{} (Alpha) - Privacy First", version);
 
         // Get active tab from tab states
-        let tab_states = self.tab_manager.get_tab_states();
+        let tab_states = &self.tabs;
         if let Some(active_tab) = tab_states.iter().find(|tab| tab.is_active) {
             // Show loading state in title if applicable
             if let Some(loading_state) = self.loading_states.get(&active_tab.id) {
@@ -556,9 +693,28 @@ impl Application for CitadelBrowser {
                 self.ui.update(ui_message)
             }
 
-            Message::Navigate(url_str) => {
-                log::info!("🧭 Navigating to: {}", url_str);
+            Message::FollowLink { page, index } => {
+                let Some(target) = self.renderer.link_target(page, index) else {
+                    return Command::none();
+                };
+                self.update(Message::Navigate(target.to_owned()))
+            }
 
+            Message::Navigate(_) | Message::Control(_) => {
+                // Keep POST bodies local to this one load, outside cloneable messages.
+                let (url_str, post) = match message {
+                    Message::Navigate(url) => (url, None),
+                    Message::Control(event) => {
+                        let Some(submission) = self.renderer.update_control(event) else {
+                            return Command::none();
+                        };
+                        if self.get_active_tab_id().is_none() {
+                            return Command::none();
+                        }
+                        (submission.url.into(), submission.post)
+                    }
+                    _ => return Command::none(),
+                };
                 // Check if engine is initialized
                 if self.engine.is_none() {
                     log::warn!("⚠️ Engine not yet initialized, cannot navigate");
@@ -570,7 +726,7 @@ impl Application for CitadelBrowser {
                 match Url::parse(&normalized_url) {
                     Ok(url) => {
                         // Get or create active tab
-                        let tab_states = self.tab_manager.get_tab_states();
+                        let tab_states = &self.tabs;
                         if tab_states.is_empty() {
                             // Create a new tab first
                             return self.update(Message::NewTab {
@@ -593,6 +749,12 @@ impl Application for CitadelBrowser {
                                     .record(normalized_url.clone());
                             }
 
+                            let navigation = uuid::Uuid::new_v4();
+                            self.navigations.insert(tab_id, navigation);
+                            self.tab_rendered.remove(&tab_id);
+                            self.tab_render_data.remove(&tab_id);
+                            self.renderer.clear_zkvm_content();
+
                             // Reflect the resolved URL in the address bar.
                             self.ui.set_address_bar_value(normalized_url.clone());
 
@@ -614,33 +776,41 @@ impl Application for CitadelBrowser {
                             };
 
                             // Start the page loading process
-                            let Some(engine) = self.engine.clone() else {
+                            let Some(mut engine) = self.engine.clone() else {
                                 log::error!("Browser engine not available for page loading");
                                 return Command::none();
                             };
+                            if self.network_config.privacy_level != PrivacyLevel::Maximum {
+                                engine.cookies = self
+                                    .sessions
+                                    .entry(tab_id)
+                                    .or_default()
+                                    .begin(navigation, &url);
+                            }
                             return Command::batch([
-                                // Set loading state in tab
                                 Command::perform(
-                                    async move {
-                                        let _ = tab_manager
-                                            .update_page_content(tab_id, loading_content)
-                                            .await;
-                                    },
-                                    {
-                                        let tab_id_copy = tab_id;
-                                        let url_copy = normalized_url.clone();
-                                        move |_| {
-                                            Message::LoadingStateUpdate(
-                                                tab_id_copy,
-                                                LoadingState::Connecting { url: url_copy },
-                                            )
-                                        }
-                                    },
+                                    tab_manager.queue_content(tab_id, loading_content),
+                                    |result| Message::TabsChanged(result.is_ok()),
                                 ),
                                 // Start loading the page
                                 Command::perform(
-                                    async move { engine.load_page_with_progress(url, tab_id).await },
-                                    move |result| Message::PageLoaded(tab_id, result),
+                                    async move {
+                                        match post {
+                                            Some(post) => {
+                                                engine
+                                                    .post_form_page(
+                                                        &post.document,
+                                                        &url,
+                                                        &post.body,
+                                                    )
+                                                    .await
+                                            }
+                                            None => {
+                                                engine.load_page_with_progress(url, tab_id).await
+                                            }
+                                        }
+                                    },
+                                    move |result| Message::PageLoaded(tab_id, navigation, result),
                                 ),
                             ]);
                         }
@@ -648,15 +818,10 @@ impl Application for CitadelBrowser {
                         Command::none()
                     }
                     Err(e) => {
-                        log::error!("❌ Invalid URL: {} - {}", url_str, e);
+                        log::warn!("Invalid navigation URL");
 
                         // Show user-friendly error
-                        if let Some(active_tab) = self
-                            .tab_manager
-                            .get_tab_states()
-                            .iter()
-                            .find(|tab| tab.is_active)
-                        {
+                        if let Some(active_tab) = self.tabs.iter().find(|tab| tab.is_active) {
                             let error = LoadingError {
                                 error_type: ErrorType::Content,
                                 message: format!("Invalid URL: {}", e),
@@ -673,15 +838,34 @@ impl Application for CitadelBrowser {
                 }
             }
 
-            Message::PageLoaded(tab_id, result) => {
-                // Clear loading state
+            Message::PageLoaded(tab_id, navigation, result) => {
+                if self.navigations.get(&tab_id) != Some(&navigation) {
+                    return Command::none();
+                }
                 self.loading_states.remove(&tab_id);
+                // Redirects and HTTPS upgrades can change the requested address.
+                if self.get_active_tab_id() == Some(tab_id)
+                    && self
+                        .tab_history
+                        .get(&tab_id)
+                        .and_then(|h| h.entries.get(h.current))
+                        .is_some_and(|requested| requested == self.ui.address_bar_value())
+                {
+                    let url = match &result {
+                        Ok(page) => &page.url,
+                        Err(error) => &error.url,
+                    };
+                    self.ui.set_address_bar_value(url.clone());
+                }
 
                 match result {
                     Ok(page_data) => {
+                        // Back/forward must revisit the final page, never the POST endpoint.
+                        if let Some(history) = self.tab_history.get_mut(&tab_id) {
+                            history.resolve_current(&page_data.url);
+                        }
                         log::info!(
-                            "✅ Page loaded successfully: {}, {} elements, {} bytes",
-                            page_data.title,
+                            "Page loaded: {} elements, {} bytes",
                             page_data.element_count,
                             page_data.size_bytes
                         );
@@ -698,7 +882,6 @@ impl Application for CitadelBrowser {
                             self.tab_render_data
                                 .insert(tab_id, (dom.clone(), stylesheet.clone()));
                         }
-                        self.renderer.clear_zkvm_content();
 
                         // Initialize scroll state for this tab
                         self.initialize_tab_scroll_state(tab_id);
@@ -723,23 +906,30 @@ impl Application for CitadelBrowser {
                             tab_id
                         );
 
-                        return Command::batch([
-                            // Persist loaded content + flip loading state to Idle.
+                        Command::batch([
                             Command::perform(
-                                async move {
-                                    let _ = tab_manager.update_page_content(tab_id, content).await;
-                                },
-                                move |_| Message::LoadingStateUpdate(tab_id, LoadingState::Idle),
+                                tab_manager.queue_content(tab_id, content),
+                                |result| Message::TabsChanged(result.is_ok()),
                             ),
                             // Render the page INSIDE the tab's zero-knowledge boundary.
                             Command::perform(
-                                Self::render_via_zkvm(tab_id, render_url, raw_html, viewport_width),
-                                |(tid, rendered)| Message::ZkVmRendered(tid, rendered),
+                                Self::render_document(
+                                    tab_id,
+                                    render_url,
+                                    raw_html,
+                                    viewport_width,
+                                    page_data.allow_external_css
+                                        && self.network_config.privacy_level
+                                            != PrivacyLevel::Maximum,
+                                ),
+                                move |(tid, rendered)| {
+                                    Message::ZkVmRendered(tid, navigation, rendered)
+                                },
                             ),
-                        ]);
+                        ])
                     }
                     Err(error) => {
-                        log::error!("❌ Page loading failed: {} - {}", error.url, error.message);
+                        self.navigations.remove(&tab_id);
 
                         // Store error state for user feedback
                         self.error_states.insert(tab_id, error.message.clone());
@@ -751,18 +941,10 @@ impl Application for CitadelBrowser {
                             error: error.message.clone(),
                         };
 
-                        return Command::perform(
-                            async move {
-                                let _ =
-                                    tab_manager.update_page_content(tab_id, error_content).await;
-                            },
-                            {
-                                let tab_id_copy = tab_id;
-                                move |_| {
-                                    Message::LoadingStateUpdate(tab_id_copy, LoadingState::Idle)
-                                }
-                            },
-                        );
+                        Command::perform(
+                            tab_manager.queue_content(tab_id, error_content),
+                            |result| Message::TabsChanged(result.is_ok()),
+                        )
                     }
                 }
             }
@@ -773,109 +955,40 @@ impl Application for CitadelBrowser {
             } => {
                 log::info!("📑 Creating new tab: {:?}", tab_type);
 
-                let tab_manager = self.tab_manager.clone();
-                let url = initial_url
-                    .as_ref()
-                    .map(|u| u.clone())
-                    .unwrap_or_else(|| "about:blank".to_string());
-                let initial_url_copy = initial_url.clone(); // Clone for the closure
-
-                return Command::perform(
-                    async move { tab_manager.open_tab(url.clone(), tab_type).await },
+                let url = initial_url.clone().unwrap_or_else(|| "about:blank".into());
+                Command::perform(
+                    self.tab_manager.queue_foreground_tab(url, tab_type),
                     move |result| match result {
-                        Ok(tab_id) => {
-                            log::info!("✅ Tab created successfully: {}", tab_id);
-                            Message::TabOpened {
-                                tab_id,
-                                initial_url: initial_url_copy,
-                            }
-                        }
+                        Ok(tab_id) => Message::TabOpened {
+                            tab_id,
+                            initial_url,
+                        },
                         Err(e) => {
                             log::error!("❌ Failed to create tab: {}", e);
                             Message::InitializationError(format!("Failed to create tab: {}", e))
                         }
                     },
-                );
+                )
             }
 
             Message::CloseTab(tab_id) => {
-                log::info!("🗑️ Closing tab: {}", tab_id);
-
-                // Clean up state
-                self.error_states.remove(&tab_id);
-                self.loading_states.remove(&tab_id);
-                self.tab_render_data.remove(&tab_id);
-                self.tab_rendered.remove(&tab_id);
-                self.tab_history.remove(&tab_id);
-                self.tab_scroll_states.remove(&tab_id);
-                self.tab_zoom_levels.remove(&tab_id);
-
-                let tab_manager = self.tab_manager.clone();
-                return Command::perform(
-                    async move { tab_manager.close_tab(tab_id).await },
-                    move |result| match result {
-                        Ok(_) => {
-                            log::info!("✅ Tab closed successfully");
-                            Message::LoadingStateUpdate(tab_id, LoadingState::Idle)
-                            // Dummy message
-                        }
-                        Err(e) => {
-                            log::error!("❌ Failed to close tab: {}", e);
-                            Message::InitializationError(format!("Failed to close tab: {}", e))
-                        }
-                    },
-                );
+                Command::perform(self.tab_manager.queue_close(tab_id), |result| {
+                    Message::TabsChanged(result.is_ok())
+                })
             }
 
             Message::SwitchTab(tab_id) => {
-                log::info!("🔄 Switching to tab: {}", tab_id);
-
-                // Restore this tab's own sanitized ZKVM render (or clear if it has
-                // none yet). This is what makes each tab show its own page.
-                match self.tab_rendered.get(&tab_id) {
-                    Some(content) => {
-                        self.renderer.set_zkvm_content(content.clone());
-                        self.update_scroll_state_for_content(tab_id);
-                        log::info!("✅ Restored ZKVM render for tab {}", tab_id);
-                    }
-                    None => {
-                        self.renderer.clear_zkvm_content();
-                        log::info!("No render stored for tab {} yet", tab_id);
-                    }
-                }
-
-                // Reflect the switched-to tab's URL in the address bar.
-                if let Some(url) = self
-                    .tab_manager
-                    .get_tab_states()
-                    .iter()
-                    .find(|t| t.id == tab_id)
-                    .map(|t| t.url.clone())
-                {
-                    self.ui.set_address_bar_value(url);
-                }
-
-                let tab_manager = self.tab_manager.clone();
-                let tab_id_copy = tab_id; // Copy the UUID
-                return Command::perform(
-                    async move { tab_manager.switch_tab(tab_id_copy).await },
-                    move |result| match result {
-                        Ok(_) => {
-                            log::info!("✅ Tab switched successfully");
-                            Message::LoadingStateUpdate(tab_id_copy, LoadingState::Idle)
-                            // Dummy message
-                        }
-                        Err(e) => {
-                            log::error!("❌ Failed to switch tab: {}", e);
-                            Message::InitializationError(format!("Tab switch error: {}", e))
-                        }
-                    },
-                );
+                Command::perform(self.tab_manager.queue_switch(tab_id), |result| {
+                    Message::TabsChanged(result.is_ok())
+                })
             }
 
             Message::UpdatePrivacy(level) => {
                 log::info!("🔒 Updating privacy level to: {:?}", level);
                 self.network_config.privacy_level = level;
+                if level == PrivacyLevel::Maximum {
+                    self.sessions.clear();
+                }
 
                 // TODO: Update engine configuration and reload if necessary
                 Command::none()
@@ -893,9 +1006,11 @@ impl Application for CitadelBrowser {
                 Command::none()
             }
 
-            Message::LoadingStateUpdate(tab_id, state) => {
-                log::debug!("📊 Loading state update for tab {}: {:?}", tab_id, state);
-                self.loading_states.insert(tab_id, state);
+            Message::TabsChanged(success) => {
+                if !success {
+                    log::warn!("Tab operation failed");
+                }
+                self.sync_tabs();
                 Command::none()
             }
 
@@ -908,12 +1023,7 @@ impl Application for CitadelBrowser {
             Message::RefreshTab => {
                 log::info!("🔄 Refreshing current tab");
 
-                if let Some(active_tab) = self
-                    .tab_manager
-                    .get_tab_states()
-                    .iter()
-                    .find(|tab| tab.is_active)
-                {
+                if let Some(active_tab) = self.tabs.iter().find(|tab| tab.is_active) {
                     // Get current URL from tab content
                     match &active_tab.content {
                         PageContent::Loaded { url, .. }
@@ -940,7 +1050,6 @@ impl Application for CitadelBrowser {
                     .get_mut(&tab_id)
                     .and_then(TabHistory::go_back)
                 {
-                    log::info!("⬅️ Back to {}", url);
                     self.history_suppress = true;
                     return self.update(Message::Navigate(url));
                 }
@@ -956,7 +1065,6 @@ impl Application for CitadelBrowser {
                     .get_mut(&tab_id)
                     .and_then(TabHistory::go_forward)
                 {
-                    log::info!("➡️ Forward to {}", url);
                     self.history_suppress = true;
                     return self.update(Message::Navigate(url));
                 }
@@ -966,14 +1074,20 @@ impl Application for CitadelBrowser {
             Message::StopLoading(tab_id) => {
                 log::info!("⏹️ Stopping loading for tab: {}", tab_id);
 
-                // Clear loading state
+                if let Some(session) = self.sessions.get(&tab_id) {
+                    session.stop();
+                }
                 self.loading_states.remove(&tab_id);
 
-                // TODO: Cancel ongoing requests
+                self.navigations.remove(&tab_id);
                 Command::none()
             }
 
-            Message::ZkVmRendered(tab_id, rendered) => {
+            Message::ZkVmRendered(tab_id, navigation, rendered) => {
+                if self.navigations.get(&tab_id) != Some(&navigation) {
+                    return Command::none();
+                }
+                self.navigations.remove(&tab_id);
                 match rendered {
                     Some(content) => {
                         log::info!(
@@ -1009,12 +1123,13 @@ impl Application for CitadelBrowser {
                 tab_id,
                 initial_url,
             } => {
-                log::info!("🔗 Tab {} opened", tab_id);
-
-                // TODO: Get channel from tab manager and setup receiver
-                // For now, just navigate if URL provided
-
-                // Navigate if initial URL provided
+                self.sync_tabs();
+                // Never redirect a different tab if this acknowledgement arrived late.
+                if self.get_active_tab_id() != Some(tab_id)
+                    || self.tab_history.contains_key(&tab_id)
+                {
+                    return Command::none();
+                }
                 if let Some(url) = initial_url {
                     self.update(Message::Navigate(url))
                 } else {
@@ -1023,8 +1138,6 @@ impl Application for CitadelBrowser {
             }
 
             Message::FormInteraction(form_message) => {
-                log::info!("📝 Form interaction: {:?}", form_message);
-
                 // Handle form interaction in the renderer
                 self.renderer.handle_form_message(form_message.clone());
 
@@ -1038,12 +1151,6 @@ impl Application for CitadelBrowser {
             }
 
             Message::FormSubmit(submission) => {
-                log::info!(
-                    "📤 Form submission request: {} -> {}",
-                    submission.form_id,
-                    submission.action
-                );
-
                 // Validate form submission security
                 if !self.validate_form_security(&submission) {
                     log::warn!("🛡️ Form submission blocked for security reasons");
@@ -1328,8 +1435,8 @@ impl Application for CitadelBrowser {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        self.ui.view(
-            &self.tab_manager,
+        self.ui.view_snapshot(
+            &self.tabs,
             &self.network_config,
             &self.renderer,
             &self.viewport_info,
@@ -1352,16 +1459,63 @@ impl Application for CitadelBrowser {
 }
 
 impl CitadelBrowser {
-    /// Render a page inside the tab's zero-knowledge boundary.
-    ///
-    /// Spins up an isolated renderer task bound to a fresh AES-256-GCM encrypted
-    /// channel, sends ONLY the raw untrusted bytes across, and awaits the
-    /// sanitized display list. The host never parses the markup for display.
+    #[cfg(test)]
     async fn render_via_zkvm(
         tab_id: uuid::Uuid,
         url: String,
         raw_html: String,
         viewport_width: f32,
+    ) -> (uuid::Uuid, Option<citadel_tabs::RenderedContent>) {
+        Self::render_document(tab_id, url, raw_html, viewport_width, false).await
+    }
+
+    // A single bounded batch. Preserve link order even when downloads finish out of order.
+    async fn fetch_styles(document: &str, params: &str) -> Option<String> {
+        use citadel_tabs::zkvm_renderer::{MAX_LINK_BYTES, MAX_SHEETS};
+        if params.len() > MAX_SHEETS * (6 * MAX_LINK_BYTES + 4) + 2 {
+            return None;
+        }
+        let links: Vec<String> = serde_json::from_str(params).ok()?;
+        if links.is_empty() || links.len() > MAX_SHEETS {
+            return None;
+        }
+        let document = Url::parse(document).ok()?;
+        let mut pending = tokio::task::JoinSet::new();
+        let mut sheets = vec![None; links.len()];
+        for (i, href) in links.iter().enumerate() {
+            if links[..i].contains(href) {
+                continue;
+            }
+            let document = document.clone();
+            let href = href.clone();
+            pending.spawn(async move {
+                (
+                    i,
+                    citadel_networking::http::fetch_stylesheet(&document, &href).await,
+                )
+            });
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while let Ok(Some(result)) = tokio::time::timeout_at(deadline, pending.join_next()).await {
+            if let Ok((i, css)) = result {
+                for (j, link) in links.iter().enumerate() {
+                    if link == &links[i] {
+                        sheets[j] = css.clone();
+                    }
+                }
+            }
+        }
+        // Dropping the JoinSet cancels outstanding downloads.
+        serde_json::to_string(&sheets).ok()
+    }
+
+    /// The renderer discovers links and parses CSS. The host controls network access.
+    async fn render_document(
+        tab_id: uuid::Uuid,
+        url: String,
+        raw_html: String,
+        viewport_width: f32,
+        allow_resources: bool,
     ) -> (uuid::Uuid, Option<citadel_tabs::RenderedContent>) {
         use citadel_zkvm::{Channel, ChannelMessage};
 
@@ -1397,7 +1551,12 @@ impl CitadelBrowser {
 
         if let Err(e) = host_side
             .send(ChannelMessage::Control {
-                command: "render_page".to_string(),
+                command: if allow_resources {
+                    "render_with_styles"
+                } else {
+                    "render_page"
+                }
+                .into(),
                 params,
             })
             .await
@@ -1406,20 +1565,56 @@ impl CitadelBrowser {
             return (tab_id, None);
         }
 
-        match tokio::time::timeout(std::time::Duration::from_secs(15), host_side.receive()).await {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut reply = tokio::time::timeout_at(deadline, host_side.receive()).await;
+        if let Ok(Ok(ChannelMessage::Control { command, params })) = &reply {
+            if allow_resources && command == "stylesheet_requests" {
+                let Some(data) = Self::fetch_styles(&request.url, params).await else {
+                    return (tab_id, None);
+                };
+                if host_side
+                    .send(ChannelMessage::Control {
+                        command: "stylesheet_data".into(),
+                        params: data,
+                    })
+                    .await
+                    .is_err()
+                {
+                    return (tab_id, None);
+                }
+                reply = tokio::time::timeout_at(deadline, host_side.receive()).await;
+            }
+        }
+        match reply {
             Ok(Ok(ChannelMessage::Control { command, params }))
                 if command == "rendered_content" =>
             {
                 match serde_json::from_str::<citadel_tabs::RenderedContent>(&params) {
-                    Ok(content) => (tab_id, Some(content)),
+                    Ok(mut content)
+                        if content.url == request.url && content.security_metadata.sanitized =>
+                    {
+                        #[cfg(target_os = "linux")]
+                        if allow_resources {
+                            load_images(&mut content).await;
+                        }
+                        content.images.retain_mut(|slot| {
+                            slot.src = String::new();
+                            slot.rgba.is_some()
+                        });
+                        (tab_id, Some(content))
+                    }
+                    Ok(_) => {
+                        log::error!("Rejected inconsistent render response");
+                        (tab_id, None)
+                    }
                     Err(e) => {
                         log::error!("🚨 ZKVM rendered_content parse failed: {}", e);
                         (tab_id, None)
                     }
                 }
             }
-            Ok(Ok(other)) => {
-                log::error!("🚨 ZKVM returned unexpected message: {:?}", other);
+            Ok(Ok(_)) => {
+                log::error!("🚨 ZKVM returned unexpected message");
                 (tab_id, None)
             }
             Ok(Err(e)) => {
@@ -1435,21 +1630,12 @@ impl CitadelBrowser {
 
     /// Validate form submission security
     fn validate_form_security(&self, submission: &FormSubmission) -> bool {
-        log::info!(
-            "🛡️ Validating form submission security for: {}",
-            submission.action
-        );
-
         // Block submissions to non-HTTPS URLs (except localhost for development)
         if !submission.action.starts_with("https://")
             && !submission.action.starts_with("http://localhost")
             && !submission.action.starts_with("http://127.0.0.1")
             && submission.action != "#"
         {
-            log::warn!(
-                "🛡️ Blocking insecure form submission to: {}",
-                submission.action
-            );
             return false;
         }
 
@@ -1493,13 +1679,36 @@ impl CitadelBrowser {
         self.privacy_sender.clone()
     }
 
+    fn sync_tabs(&mut self) {
+        let previous = self.get_active_tab_id();
+        self.tabs = self.tab_manager.get_tab_states();
+        self.cleanup_old_tab_data();
+
+        let active = self.get_active_tab_id();
+        if previous == active {
+            return;
+        }
+        if let Some(id) = previous.filter(|id| self.tab_rendered.contains_key(id)) {
+            self.background_edits
+                .insert(id, self.renderer.edits.take_for_background());
+        }
+        self.renderer.clear_zkvm_content();
+        let Some(tab) = self.tabs.iter().find(|tab| tab.is_active) else {
+            self.ui.set_address_bar_value(String::new());
+            return;
+        };
+        self.ui.set_address_bar_value(tab.url.clone());
+        let id = tab.id;
+        if let Some(content) = self.tab_rendered.get(&id) {
+            self.renderer.set_zkvm_content(content.clone());
+            self.renderer.edits = self.background_edits.remove(&id).unwrap_or_default();
+            self.update_scroll_state_for_content(id);
+        }
+    }
+
     /// Get the active tab ID
     fn get_active_tab_id(&self) -> Option<uuid::Uuid> {
-        self.tab_manager
-            .get_tab_states()
-            .iter()
-            .find(|tab| tab.is_active)
-            .map(|tab| tab.id)
+        self.tabs.iter().find(|tab| tab.is_active).map(|tab| tab.id)
     }
 
     /// Get the active tab's scroll state
@@ -1667,15 +1876,16 @@ impl CitadelBrowser {
     }
 
     /// Clean up old tab render data
-    #[allow(dead_code)] // Will be used when implementing memory management
     fn cleanup_old_tab_data(&mut self) {
-        let active_tabs: std::collections::HashSet<uuid::Uuid> = self
-            .tab_manager
-            .get_tab_states()
-            .iter()
-            .map(|tab| tab.id)
-            .collect();
+        let active_tabs: std::collections::HashSet<uuid::Uuid> =
+            self.tabs.iter().map(|tab| tab.id).collect();
 
+        self.navigations.retain(|id, _| active_tabs.contains(id));
+        self.sessions.retain(|id, _| active_tabs.contains(id));
+        self.background_edits
+            .retain(|id, _| active_tabs.contains(id));
+        self.tab_rendered.retain(|id, _| active_tabs.contains(id));
+        self.tab_history.retain(|id, _| active_tabs.contains(id));
         // Remove render data for closed tabs
         self.tab_render_data
             .retain(|tab_id, _| active_tabs.contains(tab_id));
@@ -1730,12 +1940,8 @@ impl CitadelBrowser {
 
         // For now, just ensure we don't have too many error states
         if self.error_states.len() > 50 {
-            let active_tabs: std::collections::HashSet<uuid::Uuid> = self
-                .tab_manager
-                .get_tab_states()
-                .iter()
-                .map(|tab| tab.id)
-                .collect();
+            let active_tabs: std::collections::HashSet<uuid::Uuid> =
+                self.tabs.iter().map(|tab| tab.id).collect();
 
             self.error_states
                 .retain(|tab_id, _| active_tabs.contains(tab_id));
@@ -1810,8 +2016,60 @@ fn extract_title(html: &str) -> Option<String> {
 }
 
 #[cfg(test)]
+#[path = "tab_tests.rs"]
+mod tab_tests;
+
+#[cfg(test)]
 mod tests {
-    use super::TabHistory;
+    use super::{CitadelBrowser, TabHistory};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_dimensions_are_bounded_before_allocation() {
+        assert_eq!(super::pixel_bytes(1024, 1024), Some(4194304));
+        for (w, h) in [(0, 1), (1, 0), (1025, 1), (1, 1025), (u32::MAX, u32::MAX)] {
+            assert_eq!(super::pixel_bytes(w, h), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn blocked_styles_do_not_prevent_inline_rendering() {
+        let url = "https://example.org/page";
+        assert!(
+            CitadelBrowser::fetch_styles(url, r#"["a","b","c","d","e"]"#)
+                .await
+                .is_none()
+        );
+        let html = r#"<link rel="stylesheet" href="https://elsewhere.example/a.css">
+            <style>body { background-color: #112233; }</style><p>OK</p>"#;
+        for enabled in [true, false] {
+            let (_, result) = CitadelBrowser::render_document(
+                uuid::Uuid::new_v4(),
+                url.into(),
+                html.into(),
+                640.,
+                enabled,
+            )
+            .await;
+            assert_eq!(result.unwrap().background, [17, 34, 51]);
+        }
+    }
+
+    #[test]
+    fn redirected_form_history_uses_the_landing_page() {
+        let mut history = TabHistory::default();
+        history.record("https://example.org/login".into());
+        history.record("https://example.org/submit".into());
+        history.resolve_current("https://example.org/account");
+        assert_eq!(
+            history.go_back().as_deref(),
+            Some("https://example.org/login")
+        );
+        assert_eq!(
+            history.go_forward().as_deref(),
+            Some("https://example.org/account")
+        );
+    }
 
     #[test]
     fn history_back_forward_truncate_and_dedup() {

@@ -13,24 +13,19 @@ use crate::error::NetworkError;
 use crate::resource::ResourceType;
 
 /// Comprehensive tracker blocking levels
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BlockingLevel {
     /// Disabled - no tracker blocking
     Disabled,
     /// Basic - block known major trackers only
     Basic,
     /// Standard - block trackers, analytics, and social media widgets
+    #[default]
     Standard,
     /// Aggressive - block all third-party resources by default
     Aggressive,
     /// Paranoid - block everything except essential first-party resources
     Paranoid,
-}
-
-impl Default for BlockingLevel {
-    fn default() -> Self {
-        Self::Standard
-    }
 }
 
 /// Configuration for tracker blocking
@@ -159,7 +154,7 @@ pub struct TrackerBlockingEngine {
     /// Fast lookup table for domain blocking
     domain_lookup: Arc<RwLock<HashSet<String>>>,
     /// Pattern matching for dynamic blocking
-    pattern_cache: Arc<RwLock<HashMap<String, bool>>>,
+    pattern_cache: Arc<RwLock<HashMap<String, Option<BlockingCategory>>>>,
     /// Statistics
     stats: Arc<Mutex<TrackerBlockingStats>>,
     /// Recently blocked requests (for logging/debugging)
@@ -296,7 +291,12 @@ impl TrackerBlockingEngine {
             *bl = blocklists;
         }
 
-        self.rebuild_lookup_table().await;
+        {
+            let config = self.config.read().map_err(|_| {
+                NetworkError::ResourceError("tracker configuration unavailable".into())
+            })?;
+            self.rebuild_lookup_table(&config);
+        }
 
         // Update last update time
         if let Ok(mut stats) = self.stats.try_lock() {
@@ -319,27 +319,22 @@ impl TrackerBlockingEngine {
     }
 
     /// Rebuild the fast lookup table from all enabled blocklists
-    async fn rebuild_lookup_table(&self) {
+    fn rebuild_lookup_table(&self, config: &BlocklistConfig) {
         let mut domain_set = HashSet::new();
         let mut total_entries = 0;
 
         if let Ok(blocklists) = self.blocklists.read() {
             for (category, source) in blocklists.iter() {
-                if source.enabled {
-                    // Check if this category should be blocked based on configuration
-                    if self.is_category_enabled(*category).await {
-                        domain_set.extend(source.domains.iter().cloned());
-                        total_entries += source.domains.len();
-                    }
+                if source.enabled && Self::is_category_enabled(config, *category) {
+                    domain_set.extend(source.domains.iter().cloned());
+                    total_entries += source.domains.len();
                 }
             }
         }
 
         // Add custom block list
-        if let Ok(config) = self.config.read() {
-            domain_set.extend(config.custom_block_list.iter().cloned());
-            total_entries += config.custom_block_list.len();
-        }
+        domain_set.extend(config.custom_block_list.iter().cloned());
+        total_entries += config.custom_block_list.len();
 
         // Update lookup table
         if let Ok(mut lookup) = self.domain_lookup.write() {
@@ -355,45 +350,41 @@ impl TrackerBlockingEngine {
     }
 
     /// Check if a category should be blocked based on current configuration
-    async fn is_category_enabled(&self, category: BlockingCategory) -> bool {
-        if let Ok(config) = self.config.read() {
-            let level_enabled = match config.blocking_level {
-                BlockingLevel::Disabled => false,
-                BlockingLevel::Basic => matches!(
-                    category,
-                    BlockingCategory::Advertising | BlockingCategory::Malware
-                ),
-                BlockingLevel::Standard => matches!(
-                    category,
-                    BlockingCategory::Advertising
-                        | BlockingCategory::Analytics
-                        | BlockingCategory::SocialMedia
-                        | BlockingCategory::Malware
-                ),
-                BlockingLevel::Aggressive => matches!(
-                    category,
-                    BlockingCategory::Advertising
-                        | BlockingCategory::Analytics
-                        | BlockingCategory::SocialMedia
-                        | BlockingCategory::Fingerprinting
-                        | BlockingCategory::Cryptomining
-                        | BlockingCategory::Malware
-                        | BlockingCategory::ThirdParty
-                ),
-                BlockingLevel::Paranoid => true, // Block everything except allow list
-            };
+    fn is_category_enabled(config: &BlocklistConfig, category: BlockingCategory) -> bool {
+        let level_enabled = match config.blocking_level {
+            BlockingLevel::Disabled => false,
+            BlockingLevel::Basic => matches!(
+                category,
+                BlockingCategory::Advertising | BlockingCategory::Malware
+            ),
+            BlockingLevel::Standard => matches!(
+                category,
+                BlockingCategory::Advertising
+                    | BlockingCategory::Analytics
+                    | BlockingCategory::SocialMedia
+                    | BlockingCategory::Malware
+            ),
+            BlockingLevel::Aggressive => matches!(
+                category,
+                BlockingCategory::Advertising
+                    | BlockingCategory::Analytics
+                    | BlockingCategory::SocialMedia
+                    | BlockingCategory::Fingerprinting
+                    | BlockingCategory::Cryptomining
+                    | BlockingCategory::Malware
+                    | BlockingCategory::ThirdParty
+            ),
+            BlockingLevel::Paranoid => true, // Block everything except allow list
+        };
 
-            let category_enabled = match category {
-                BlockingCategory::Fingerprinting => config.block_fingerprinting,
-                BlockingCategory::Cryptomining => config.block_cryptomining,
-                BlockingCategory::Malware => config.block_malware,
-                _ => true,
-            };
+        let category_enabled = match category {
+            BlockingCategory::Fingerprinting => config.block_fingerprinting,
+            BlockingCategory::Cryptomining => config.block_cryptomining,
+            BlockingCategory::Malware => config.block_malware,
+            _ => true,
+        };
 
-            level_enabled && category_enabled
-        } else {
-            false
-        }
+        level_enabled && category_enabled
     }
 
     /// Check if a domain should be blocked
@@ -454,34 +445,9 @@ impl TrackerBlockingEngine {
             }
         }
 
-        // Check pattern matching (cached)
-        if let Some(blocked) = self.check_pattern_cache(domain).await {
-            if blocked {
-                return Some(self.create_blocked_request(
-                    domain,
-                    "Matches blocking pattern".to_string(),
-                    BlockingCategory::Unknown,
-                    None,
-                ));
-            }
-        } else {
-            // Pattern not in cache, check all patterns
-            if let Some(category) = self.check_patterns(domain).await {
-                // Cache the result
-                self.update_pattern_cache(domain, true).await;
-                return Some(self.create_blocked_request(
-                    domain,
-                    "Matches blocking pattern".to_string(),
-                    category,
-                    None,
-                ));
-            } else {
-                // Cache negative result
-                self.update_pattern_cache(domain, false).await;
-            }
-        }
-
-        None
+        self.check_patterns(domain).map(|category| {
+            self.create_blocked_request(domain, "Matches blocking pattern".into(), category, None)
+        })
     }
 
     /// Check if a URL should be blocked
@@ -532,32 +498,36 @@ impl TrackerBlockingEngine {
     }
 
     /// Check patterns against a domain
-    async fn check_patterns(&self, domain: &str) -> Option<BlockingCategory> {
-        // Collect patterns without holding the lock across await
-        let patterns_to_check = {
-            if let Ok(blocklists) = self.blocklists.read() {
-                let mut patterns = Vec::new();
-                for (category, source) in blocklists.iter() {
-                    if source.enabled {
-                        patterns.push((*category, source.patterns.clone()));
-                    }
+    fn check_patterns(&self, domain: &str) -> Option<BlockingCategory> {
+        // Keep the policy read guard through insertion. A policy update cannot
+        // clear the cache and then receive a stale decision from this lookup.
+        let config = self.config.read().ok()?;
+        if let Some(hit) = self.pattern_cache.read().ok()?.get(domain) {
+            return *hit;
+        }
+        let matched = self
+            .blocklists
+            .read()
+            .ok()?
+            .iter()
+            .find_map(|(category, source)| {
+                (source.enabled
+                    && Self::is_category_enabled(&config, *category)
+                    && source
+                        .patterns
+                        .iter()
+                        .any(|pattern| pattern.is_match(domain)))
+                .then_some(*category)
+            });
+        if config.max_cache_entries > 0 {
+            if let Ok(mut cache) = self.pattern_cache.write() {
+                if cache.len() >= config.max_cache_entries {
+                    cache.clear();
                 }
-                patterns
-            } else {
-                Vec::new()
-            }
-        };
-
-        for (category, patterns) in patterns_to_check {
-            if self.is_category_enabled(category).await {
-                for pattern in &patterns {
-                    if pattern.is_match(domain) {
-                        return Some(category);
-                    }
-                }
+                cache.insert(domain.to_owned(), matched);
             }
         }
-        None
+        matched
     }
 
     /// Check URL patterns for script-specific blocking
@@ -623,12 +593,7 @@ impl TrackerBlockingEngine {
 
     /// Record a blocked request and update statistics
     pub async fn record_blocked_request(&self, blocked: BlockedRequest) {
-        log::info!(
-            "🚫 Blocked {} request: {} ({})",
-            blocked.category.to_string(),
-            blocked.url,
-            blocked.reason
-        );
+        log::info!("Blocked {} request", blocked.category);
 
         // Emit privacy event for the scoreboard
         if let Some(sender) = &self.privacy_sender {
@@ -668,7 +633,7 @@ impl TrackerBlockingEngine {
                     }
 
                     // Sort by count (descending)
-                    domain_stats.sort_by(|a, b| b.1.cmp(&a.1));
+                    domain_stats.sort_by_key(|entry| std::cmp::Reverse(entry.1));
                     domain_stats.truncate(50);
                 }
             }
@@ -703,12 +668,17 @@ impl TrackerBlockingEngine {
 
     /// Update configuration
     pub async fn update_config(&self, new_config: BlocklistConfig) -> Result<(), NetworkError> {
-        if let Ok(mut config) = self.config.write() {
+        {
+            let mut config = self.config.write().map_err(|_| {
+                NetworkError::ResourceError("tracker configuration unavailable".into())
+            })?;
+            self.pattern_cache
+                .write()
+                .map_err(|_| NetworkError::ResourceError("tracker cache unavailable".into()))?
+                .clear();
             *config = new_config;
+            self.rebuild_lookup_table(&config);
         }
-
-        // Rebuild lookup table with new configuration
-        self.rebuild_lookup_table().await;
 
         log::info!("🔄 Tracker blocking configuration updated");
         Ok(())
@@ -748,43 +718,6 @@ impl TrackerBlockingEngine {
             }
         }
         BlockingCategory::Unknown
-    }
-
-    /// Check pattern cache
-    async fn check_pattern_cache(&self, domain: &str) -> Option<bool> {
-        // No await in this method, so no need for special handling
-        if let Ok(cache) = self.pattern_cache.read() {
-            cache.get(domain).copied()
-        } else {
-            None
-        }
-    }
-
-    /// Update pattern cache
-    async fn update_pattern_cache(&self, domain: &str, blocked: bool) {
-        // No await in this method, so no need for special handling
-        let max_entries = {
-            if let Ok(config) = self.config.read() {
-                config.max_cache_entries
-            } else {
-                100_000 // default
-            }
-        };
-
-        if let Ok(mut cache) = self.pattern_cache.write() {
-            cache.insert(domain.to_string(), blocked);
-
-            // Limit cache size
-            if cache.len() > max_entries {
-                // Remove oldest entries (simple FIFO)
-                let keys_to_remove: Vec<String> =
-                    cache.keys().take(cache.len() / 4).cloned().collect();
-
-                for key in keys_to_remove {
-                    cache.remove(&key);
-                }
-            }
-        }
     }
 
     // Built-in domain lists (these would ideally be loaded from external sources)
@@ -1062,6 +995,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pattern_cache_respects_policy_changes() {
+        let engine = TrackerBlockingEngine::new().await.unwrap();
+        let domain = "analytics.example.com";
+        for level in [
+            BlockingLevel::Standard,
+            BlockingLevel::Basic,
+            BlockingLevel::Standard,
+        ] {
+            engine
+                .update_config(BlocklistConfig {
+                    blocking_level: level,
+                    ..BlocklistConfig::default()
+                })
+                .await
+                .unwrap();
+            for _ in 0..2 {
+                let blocked = engine.should_block_domain(domain).await;
+                assert_eq!(
+                    blocked.map(|request| request.category),
+                    (level == BlockingLevel::Standard).then_some(BlockingCategory::Analytics)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn test_allow_list() {
         let mut config = BlocklistConfig::default();
         config.allow_list.insert("doubleclick.net".to_string());
@@ -1074,18 +1033,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn config_rebuild_can_run_on_a_worker_thread() {
+        let engine = TrackerBlockingEngine::new().await.unwrap();
+        let engine = tokio::spawn(async move {
+            let mut config = BlocklistConfig::default();
+            config.custom_block_list.insert("custom.example".into());
+            engine.update_config(config).await.unwrap();
+            engine
+        })
+        .await
+        .unwrap();
+        assert!(engine.should_block_domain("custom.example").await.is_some());
+    }
+
+    #[tokio::test]
     async fn test_blocking_levels() {
         // Test disabled level
-        let mut config = BlocklistConfig::default();
-        config.blocking_level = BlockingLevel::Disabled;
+        let config = BlocklistConfig {
+            blocking_level: BlockingLevel::Disabled,
+            ..BlocklistConfig::default()
+        };
 
         let engine = TrackerBlockingEngine::with_config(config).await.unwrap();
         let not_blocked = engine.should_block_domain("doubleclick.net").await;
         assert!(not_blocked.is_none());
 
         // Test basic level
-        let mut config = BlocklistConfig::default();
-        config.blocking_level = BlockingLevel::Basic;
+        let config = BlocklistConfig {
+            blocking_level: BlockingLevel::Basic,
+            ..BlocklistConfig::default()
+        };
 
         let engine = TrackerBlockingEngine::with_config(config).await.unwrap();
         let blocked = engine.should_block_domain("doubleclick.net").await;

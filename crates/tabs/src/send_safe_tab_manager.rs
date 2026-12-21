@@ -5,9 +5,10 @@
 
 use crate::{PageContent, Tab, TabError, TabResult, TabState, TabType};
 use citadel_zkvm::{Channel as ZkVmChannel, ChannelMessage};
+use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::{mpsc, oneshot, RwLock};
+use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 /// Commands that can be sent to the tab manager
@@ -15,6 +16,7 @@ pub enum TabManagerCommand {
     OpenTab {
         url: String,
         tab_type: TabType,
+        foreground: bool,
         response: oneshot::Sender<TabResult<Uuid>>,
     },
     CloseTab {
@@ -84,6 +86,7 @@ impl SendSafeTabManager {
                 TabManagerCommand::OpenTab {
                     url,
                     tab_type,
+                    foreground,
                     response,
                 } => {
                     // Create a real ZKVM tab
@@ -98,16 +101,19 @@ impl SendSafeTabManager {
                             // Store the tab instance
                             tabs.insert(tab_id, tab);
 
-                            let mut states_guard = states.write().await;
+                            let mut states_guard = states.write();
 
-                            // If this is the first tab, make it active
-                            if states_guard.is_empty() {
-                                let mut active_state = tab_state;
-                                active_state.is_active = true;
-                                states_guard.push(active_state);
-                            } else {
-                                states_guard.push(tab_state);
+                            let mut state = tab_state;
+                            state.is_active = foreground || states_guard.is_empty();
+                            if foreground {
+                                if state.url == "about:blank" {
+                                    state.content = PageContent::Empty;
+                                }
+                                for other in states_guard.iter_mut() {
+                                    other.is_active = false;
+                                }
                             }
+                            states_guard.push(state);
 
                             log::info!("Created ZKVM tab {}", tab_id);
                             let _ = response.send(Ok(tab_id));
@@ -130,7 +136,7 @@ impl SendSafeTabManager {
                         tab_channels.remove(&tab_id);
                     }
 
-                    let mut states_guard = states.write().await;
+                    let mut states_guard = states.write();
 
                     if let Some(index) = states_guard.iter().position(|t| t.id == tab_id) {
                         let was_active = states_guard[index].is_active;
@@ -148,7 +154,7 @@ impl SendSafeTabManager {
                     }
                 }
                 TabManagerCommand::SwitchTab { tab_id, response } => {
-                    let mut states_guard = states.write().await;
+                    let mut states_guard = states.write();
 
                     // Check if tab exists
                     if !states_guard.iter().any(|t| t.id == tab_id) {
@@ -164,11 +170,11 @@ impl SendSafeTabManager {
                     let _ = response.send(Ok(()));
                 }
                 TabManagerCommand::GetTabStates { response } => {
-                    let states_guard = states.read().await;
+                    let states_guard = states.read();
                     let _ = response.send(states_guard.clone());
                 }
                 TabManagerCommand::ConvertToContainer { tab_id, response } => {
-                    let mut states_guard = states.write().await;
+                    let mut states_guard = states.write();
 
                     if let Some(state) = states_guard.iter_mut().find(|t| t.id == tab_id) {
                         match state.tab_type {
@@ -207,16 +213,24 @@ impl SendSafeTabManager {
                         }
                     }
 
-                    let mut states_guard = states.write().await;
+                    let mut states_guard = states.write();
 
                     if let Some(state) = states_guard.iter_mut().find(|t| t.id == tab_id) {
-                        // Update page content
-                        state.content = content.clone();
-
-                        // Update tab title if we have loaded content
-                        if let PageContent::Loaded { title, .. } = &content {
-                            state.title = title.clone();
+                        match &content {
+                            PageContent::Loaded { url, title, .. } => {
+                                state.url.clone_from(url);
+                                state.title.clone_from(title);
+                            }
+                            PageContent::Loading { url } | PageContent::Error { url, .. } => {
+                                state.url.clone_from(url);
+                                state.title.clear();
+                            }
+                            PageContent::Empty => {
+                                state.url = "about:blank".into();
+                                state.title.clear();
+                            }
                         }
+                        state.content = content;
 
                         log::debug!("Updated content for ZKVM tab {}", tab_id);
                         let _ = response.send(Ok(()));
@@ -247,69 +261,79 @@ impl SendSafeTabManager {
         }
     }
 
-    /// Open a new tab
-    pub async fn open_tab(&self, url: String, tab_type: TabType) -> TabResult<Uuid> {
-        let (response_sender, response_receiver) = oneshot::channel();
+    // Enqueue before handing the future to an executor. UI events must reach
+    // the actor in input order even if their futures are polled out of order.
+    fn enqueue<T>(
+        &self,
+        command: impl FnOnce(oneshot::Sender<TabResult<T>>) -> TabManagerCommand,
+    ) -> impl std::future::Future<Output = TabResult<T>> + 'static
+    where
+        T: Send + 'static,
+    {
+        let (sender, receiver) = oneshot::channel();
+        let sent = self.command_sender.send(command(sender)).is_ok();
+        async move {
+            if !sent {
+                return Err(TabError::InvalidOperation(
+                    "TabManager channel closed".into(),
+                ));
+            }
+            receiver
+                .await
+                .map_err(|_| TabError::InvalidOperation("Response channel closed".into()))?
+        }
+    }
 
-        let command = TabManagerCommand::OpenTab {
+    /// Open a new tab without stealing focus from an existing tab.
+    pub async fn open_tab(&self, url: String, tab_type: TabType) -> TabResult<Uuid> {
+        self.enqueue(move |response| TabManagerCommand::OpenTab {
             url,
             tab_type,
-            response: response_sender,
-        };
-
-        self.command_sender
-            .send(command)
-            .map_err(|_| TabError::InvalidOperation("TabManager channel closed".into()))?;
-
-        response_receiver
-            .await
-            .map_err(|_| TabError::InvalidOperation("Response channel closed".into()))?
+            foreground: false,
+            response,
+        })
+        .await
     }
 
-    /// Close a tab
+    /// Queue creation and selection as a single desktop action.
+    pub fn queue_foreground_tab(
+        &self,
+        url: String,
+        tab_type: TabType,
+    ) -> impl std::future::Future<Output = TabResult<Uuid>> + 'static {
+        self.enqueue(move |response| TabManagerCommand::OpenTab {
+            url,
+            tab_type,
+            foreground: true,
+            response,
+        })
+    }
+
+    pub fn queue_close(
+        &self,
+        tab_id: Uuid,
+    ) -> impl std::future::Future<Output = TabResult<()>> + 'static {
+        self.enqueue(move |response| TabManagerCommand::CloseTab { tab_id, response })
+    }
+
     pub async fn close_tab(&self, tab_id: Uuid) -> TabResult<()> {
-        let (response_sender, response_receiver) = oneshot::channel();
-
-        let command = TabManagerCommand::CloseTab {
-            tab_id,
-            response: response_sender,
-        };
-
-        self.command_sender
-            .send(command)
-            .map_err(|_| TabError::InvalidOperation("TabManager channel closed".into()))?;
-
-        response_receiver
-            .await
-            .map_err(|_| TabError::InvalidOperation("Response channel closed".into()))?
+        self.queue_close(tab_id).await
     }
 
-    /// Switch to a different tab
+    pub fn queue_switch(
+        &self,
+        tab_id: Uuid,
+    ) -> impl std::future::Future<Output = TabResult<()>> + 'static {
+        self.enqueue(move |response| TabManagerCommand::SwitchTab { tab_id, response })
+    }
+
     pub async fn switch_tab(&self, tab_id: Uuid) -> TabResult<()> {
-        let (response_sender, response_receiver) = oneshot::channel();
-
-        let command = TabManagerCommand::SwitchTab {
-            tab_id,
-            response: response_sender,
-        };
-
-        self.command_sender
-            .send(command)
-            .map_err(|_| TabError::InvalidOperation("TabManager channel closed".into()))?;
-
-        response_receiver
-            .await
-            .map_err(|_| TabError::InvalidOperation("Response channel closed".into()))?
+        self.queue_switch(tab_id).await
     }
 
-    /// Get all tab states
+    /// No lock spans an await. Contention must never look like an empty browser.
     pub fn get_tab_states(&self) -> Vec<TabState> {
-        // For immediate access, return the cached states
-        // This is safe because we only read the data
-        match self.tab_states.try_read() {
-            Ok(states) => states.clone(),
-            Err(_) => Vec::new(), // Return empty if locked
-        }
+        self.tab_states.read().clone()
     }
 
     /// Convert a tab to a container
@@ -330,23 +354,20 @@ impl SendSafeTabManager {
             .map_err(|_| TabError::InvalidOperation("Response channel closed".into()))?
     }
 
-    /// Update page content for a tab
-    pub async fn update_page_content(&self, tab_id: Uuid, content: PageContent) -> TabResult<()> {
-        let (response_sender, response_receiver) = oneshot::channel();
-
-        let command = TabManagerCommand::UpdatePageContent {
+    pub fn queue_content(
+        &self,
+        tab_id: Uuid,
+        content: PageContent,
+    ) -> impl std::future::Future<Output = TabResult<()>> + 'static {
+        self.enqueue(move |response| TabManagerCommand::UpdatePageContent {
             tab_id,
             content,
-            response: response_sender,
-        };
+            response,
+        })
+    }
 
-        self.command_sender
-            .send(command)
-            .map_err(|_| TabError::InvalidOperation("TabManager channel closed".into()))?;
-
-        response_receiver
-            .await
-            .map_err(|_| TabError::InvalidOperation("Response channel closed".into()))?
+    pub async fn update_page_content(&self, tab_id: Uuid, content: PageContent) -> TabResult<()> {
+        self.queue_content(tab_id, content).await
     }
 
     /// Send a message to a specific tab's ZKVM channel

@@ -30,7 +30,7 @@ tokio = { version = "1.0", features = ["full"] }
 futures = "0.3"
 
 # Security & sanitization
-ammonia = "3.3.1"  # HTML sanitization (>=3.3.1 fixes RUSTSEC-2025-0071 SVG/MathML XSS)
+ammonia = "4.2.6"
 
 # JavaScript engine core (Boa — pure Rust, no native attack surface). JS is OFF
 # by default and runs only as an explicit opt-in, inside the per-tab ZK boundary,

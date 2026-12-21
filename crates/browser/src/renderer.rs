@@ -4,6 +4,9 @@
 //! computed layout positions from Taffy and applying CSS styles to Iced widgets.
 //! This brings the DESIGN.md vision to life with proper web page rendering.
 
+pub mod forms;
+mod links;
+
 use crate::app::Message;
 use citadel_parser::dom::{Node, NodeData};
 use citadel_parser::layout::LayoutRect;
@@ -297,7 +300,9 @@ pub struct CitadelRenderer {
     /// Sanitized display list received from the tab's ZKVM isolation boundary.
     /// When present, the host paints THIS (never the raw DOM) — the zero-knowledge
     /// rendering path.
-    zkvm_content: Option<citadel_tabs::RenderedContent>,
+    pub(crate) edits: forms::Edits,
+    image_handles: HashMap<usize, iced::widget::image::Handle>,
+    zkvm_content: Option<(uuid::Uuid, citadel_tabs::RenderedContent)>,
 }
 
 impl CitadelRenderer {
@@ -332,6 +337,8 @@ impl CitadelRenderer {
             last_layout_hash: None,
             frame_batching_enabled: true,
             pending_widget_updates: Vec::new(),
+            edits: forms::Edits::default(),
+            image_handles: HashMap::new(),
             zkvm_content: None,
         }
     }
@@ -339,16 +346,45 @@ impl CitadelRenderer {
     /// Install the sanitized display list produced by the tab's ZKVM boundary.
     /// The host renders this instead of the raw DOM — the page bytes never reach
     /// the host renderer.
-    pub fn set_zkvm_content(&mut self, content: citadel_tabs::RenderedContent) {
+    pub fn set_zkvm_content(&mut self, mut content: citadel_tabs::RenderedContent) {
         self.content_size = ContentSize {
             width: content.width,
             height: content.height,
         };
-        self.zkvm_content = Some(content);
+        self.edits = forms::Edits::default();
+        links::prepare(&mut content);
+        // Hash pixels only on installation, never on each frame.
+        self.image_handles.clear();
+        for slot in content.images.drain(..) {
+            if let Some((width, height, pixels)) = slot.rgba {
+                self.image_handles.insert(
+                    slot.index,
+                    iced::widget::image::Handle::from_pixels(width, height, pixels),
+                );
+            }
+        }
+        self.zkvm_content = Some((uuid::Uuid::new_v4(), content));
+    }
+
+    pub(crate) fn link_message(&self, index: usize) -> Option<Message> {
+        let (page, content) = self.zkvm_content.as_ref()?;
+        content.display_list.get(index)?.href.as_ref()?;
+        Some(Message::FollowLink { page: *page, index })
+    }
+
+    /// Reject delayed clicks from a different display list, even at the same URL.
+    pub(crate) fn link_target(&self, page: uuid::Uuid, index: usize) -> Option<&str> {
+        let (current, content) = self.zkvm_content.as_ref()?;
+        if *current != page {
+            return None;
+        }
+        content.display_list.get(index)?.href.as_deref()
     }
 
     /// Drop any ZKVM display list (e.g. on navigation / new tab).
     pub fn clear_zkvm_content(&mut self) {
+        self.edits = forms::Edits::default();
+        self.image_handles.clear();
         self.zkvm_content = None;
     }
 
@@ -363,12 +399,22 @@ impl CitadelRenderer {
         use citadel_tabs::DisplayKind;
         let mut col = Column::new().spacing(0).padding(16).width(Length::Fill);
 
-        for item in &content.display_list {
+        for (index, item) in content.display_list.iter().enumerate() {
             // CSS top margin (transparent gap above the box).
             if item.margin_top > 0.0 {
                 col = col.push(Space::with_height(Length::Fixed(item.margin_top)));
             }
 
+            if let Some(handle) = self.image_handles.get(&index) {
+                col = col.push(
+                    iced::widget::image(handle.clone()).content_fit(iced::ContentFit::ScaleDown),
+                );
+                continue;
+            }
+            if let Some(control) = item.control.as_deref() {
+                col = col.push(self.control_widget(index, control, &item.text));
+                continue;
+            }
             let color = Color::from_rgb8(item.color[0], item.color[1], item.color[2]);
             let label = match (item.kind, &item.href) {
                 (DisplayKind::Link, Some(href)) => format!("{}  ({})", item.text, href),
@@ -382,6 +428,16 @@ impl CitadelRenderer {
                     ..Font::DEFAULT
                 });
             }
+
+            let widget: Element<Message> = if let Some(message) = self.link_message(index) {
+                button(widget)
+                    .padding(0)
+                    .style(theme::Button::Text)
+                    .on_press(message)
+                    .into()
+            } else {
+                widget.into()
+            };
 
             // Wrap in a box with CSS background / border / padding when present.
             let has_box =
@@ -415,7 +471,7 @@ impl CitadelRenderer {
     pub fn zkvm_background(&self) -> Option<Color> {
         self.zkvm_content
             .as_ref()
-            .map(|c| Color::from_rgb8(c.background[0], c.background[1], c.background[2]))
+            .map(|(_, c)| Color::from_rgb8(c.background[0], c.background[1], c.background[2]))
     }
 
     /// Create renderer with performance monitor (TODO: Fix circular import)
@@ -615,31 +671,24 @@ impl CitadelRenderer {
 
     /// Handle form-related messages (placeholder for full implementation)
     pub fn handle_form_message(&mut self, message: FormMessage) {
-        log::info!("📝 Form message received: {:?}", message);
         match message {
             FormMessage::TextInputChanged(element_id, value) => {
-                log::info!("📝 Text input changed: {} = '{}'", element_id, value);
                 self.form_state.input_values.insert(element_id, value);
             }
             FormMessage::CheckboxToggled(element_id, checked) => {
-                log::info!("☑️ Checkbox toggled: {} = {}", element_id, checked);
                 self.form_state.checkbox_states.insert(element_id, checked);
             }
             FormMessage::RadioSelected(group_name, value) => {
-                log::info!("🔘 Radio selected: {} = '{}'", group_name, value);
                 self.form_state.radio_selections.insert(group_name, value);
             }
             FormMessage::SelectChanged(element_id, value) => {
-                log::info!("📋 Select changed: {} = '{}'", element_id, value);
                 self.form_state.select_selections.insert(element_id, value);
             }
             FormMessage::ButtonClicked(element_id) => {
-                log::info!("🔲 Button clicked: {}", element_id);
                 // Handle button click - might trigger form submission
                 self.handle_button_click(&element_id);
             }
             FormMessage::FormSubmitted(form_id) => {
-                log::info!("📤 Form submitted: {}", form_id);
                 self.handle_form_submission(&form_id);
             }
         }
@@ -665,7 +714,7 @@ impl CitadelRenderer {
     pub fn render(&self) -> Element<'_, Message> {
         // Zero-knowledge path: if the tab's ZKVM boundary returned a sanitized
         // display list, paint that and nothing else. The raw DOM is never touched.
-        if let Some(content) = &self.zkvm_content {
+        if let Some((_, content)) = &self.zkvm_content {
             return self.render_zkvm_display_list(content);
         }
 

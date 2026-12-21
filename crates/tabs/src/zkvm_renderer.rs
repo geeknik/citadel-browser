@@ -9,7 +9,7 @@
 use crate::{TabError, TabResult};
 use citadel_parser::css::{ColorValue, LengthValue};
 use citadel_parser::{
-    dom::NodeData, dom::NodeHandle, parse_css, parse_html,
+    dom::NodeData, dom::NodeHandle, html::parse_for_display, parse_css,
     security::SecurityContext as ParserSecurityContext, CitadelStylesheet,
 };
 use citadel_zkvm::{Channel, ChannelMessage};
@@ -49,6 +49,29 @@ pub enum DisplayKind {
     Generic,
 }
 
+/// Only supported form controls leave isolation. Values here are HTML defaults.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FormControl {
+    pub form: usize,
+    pub name: String,
+    pub value: String,
+    pub required: bool,
+    pub kind: ControlKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum ControlKind {
+    Text,
+    Checkbox { checked: bool },
+    Password,
+    Submit { action: String, post: bool },
+}
+
+pub const MAX_CONTROLS: usize = 128;
+pub const MAX_VALUE_BYTES: usize = 2048;
+
 /// A single positioned, styled primitive produced by isolated layout.
 ///
 /// This is the *only* representation of page content that leaves the boundary.
@@ -60,6 +83,8 @@ pub struct DisplayItem {
     pub text: String,
     /// Sanitized link target, if this item is a link.
     pub href: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<Box<FormControl>>,
     /// X position in logical pixels.
     pub x: f32,
     /// Y position in logical pixels.
@@ -108,6 +133,41 @@ pub struct SecurityMetadata {
     pub external_scripts_skipped: usize,
 }
 
+/// Nonvisual POST data in document order, separate from paintable items.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HiddenField {
+    pub form: usize,
+    pub before: usize,
+    pub name: String,
+    pub value: String,
+}
+
+impl std::fmt::Debug for HiddenField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HiddenField(redacted)")
+    }
+}
+
+pub const MAX_IMAGES: usize = 4;
+
+/// Sources are consumed by the host. Pixels never cross the DOM channel.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ImageSlot {
+    pub index: usize,
+    pub src: String,
+    #[serde(skip)]
+    pub rgba: Option<(u32, u32, Arc<[u8]>)>,
+}
+
+impl std::fmt::Debug for ImageSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImageSlot")
+            .field("index", &self.index)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Fully rendered, sanitized content ready for the host to paint.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RenderedContent {
@@ -117,6 +177,10 @@ pub struct RenderedContent {
     pub title: String,
     /// The flat, positioned display list (the render output).
     pub display_list: Vec<DisplayItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageSlot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_fields: Vec<HiddenField>,
     /// Total canvas width in logical pixels (the viewport).
     pub width: f32,
     /// Total content height in logical pixels (for scrolling).
@@ -132,6 +196,11 @@ pub struct RenderedContent {
 /// CSS resolution context threaded through the DOM walk inside the boundary.
 struct StyleCtx<'a> {
     sheet: &'a CitadelStylesheet,
+    form: Option<(usize, &'a str, bool)>,
+    controls: &'a std::cell::Cell<usize>,
+    images: Option<&'a std::cell::RefCell<Vec<ImageSlot>>>,
+    hidden: &'a std::cell::RefCell<Vec<HiddenField>>,
+    invalid_form: &'a std::cell::Cell<bool>,
     /// Viewport width / height in px, for resolving vw/vh/percent lengths.
     vw: f32,
     vh: f32,
@@ -229,23 +298,50 @@ impl ZkVmRenderer {
         Ok(())
     }
 
+    async fn request_styles(&self, links: &[String]) -> Option<Vec<Option<String>>> {
+        let mut channel = self.channel.write().await;
+        channel
+            .send(ChannelMessage::Control {
+                command: "stylesheet_requests".into(),
+                params: serde_json::to_string(links).ok()?,
+            })
+            .await
+            .ok()?;
+        let ChannelMessage::Control { command, params } =
+            tokio::time::timeout(std::time::Duration::from_secs(5), channel.receive())
+                .await
+                .ok()?
+                .ok()?
+        else {
+            return None;
+        };
+        if command != "stylesheet_data" || params.len() > 6 * MAX_SHEETS * MAX_SHEET_BYTES + 32 {
+            return None;
+        }
+        let sheets: Vec<Option<String>> = serde_json::from_str(&params).ok()?;
+        (sheets.len() == links.len() && sheets.iter().flatten().all(|s| s.len() <= MAX_SHEET_BYTES))
+            .then_some(sheets)
+    }
+
     /// Handle incoming messages in the isolated environment.
     async fn handle_message(&self, message: ChannelMessage) -> TabResult<()> {
         match message {
             ChannelMessage::Control { command, params } => match command.as_str() {
-                "render_page" => {
+                "render_page" | "render_with_styles" => {
                     let request: RenderRequest = serde_json::from_str(&params).map_err(|e| {
                         TabError::InvalidOperation(format!(
                             "ZKVM render request parse failed: {}",
                             e
                         ))
                     })?;
-                    log::info!(
-                        "🎨 ZKVM: render_page for {} ({} bytes)",
-                        request.url,
-                        request.html.len()
-                    );
-                    let rendered = render_in_isolation(&request);
+                    log::info!("Rendering {} bytes in isolation", request.html.len());
+                    let (dom, styles) = prepare_page(&request);
+                    let external = if command == "render_with_styles" && !styles.links.is_empty() {
+                        self.request_styles(&styles.links).await.unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let rendered = render_prepared(&request, dom, styles, external);
                     log::info!(
                         "✅ ZKVM: produced {} display items, {} elements blocked",
                         rendered.display_list.len(),
@@ -284,13 +380,36 @@ impl ZkVmRenderer {
 /// request opts in, the page's scripts additionally run through the privacy cage
 /// here inside the boundary; only execution *counts* (not script content) leave.
 pub fn render_in_isolation(request: &RenderRequest) -> RenderedContent {
-    // Parse the untrusted bytes inside the boundary with a bounded-depth context.
-    let security_context = Arc::new(ParserSecurityContext::new(15));
+    let (dom, styles) = prepare_page(request);
+    render_prepared(request, dom, styles, Vec::new())
+}
+
+type ParsedDom = Result<citadel_parser::Dom, citadel_parser::ParserError>;
+
+fn prepare_page(request: &RenderRequest) -> (ParsedDom, PageStyles) {
+    let dom = parse_for_display(&request.html, Arc::new(ParserSecurityContext::new(15)));
+    let mut styles = PageStyles::default();
+    if let Ok(dom) = &dom {
+        styles.collect(&dom.root());
+        // Fail closed until base URL and CSP policy evaluation are supported.
+        if styles.restricted {
+            styles.links.clear();
+        }
+    }
+    (dom, styles)
+}
+
+fn render_prepared(
+    request: &RenderRequest,
+    dom: ParsedDom,
+    styles: PageStyles,
+    external: Vec<Option<String>>,
+) -> RenderedContent {
     let vw = request.viewport_width.max(120.0);
     let vh = vw * 0.75; // No explicit viewport height crosses the boundary; approximate.
     let mut blocked: usize = 0;
 
-    let dom = match parse_html(&request.html, security_context.clone()) {
+    let dom = match dom {
         Ok(dom) => dom,
         Err(e) => {
             log::error!("🚨 ZKVM: HTML parse failed (failing closed): {}", e);
@@ -298,6 +417,8 @@ pub fn render_in_isolation(request: &RenderRequest) -> RenderedContent {
                 url: request.url.clone(),
                 title: String::new(),
                 display_list: Vec::new(),
+                images: Vec::new(),
+                hidden_fields: Vec::new(),
                 width: vw,
                 height: 0.0,
                 background: [255, 255, 255],
@@ -314,15 +435,17 @@ pub fn render_in_isolation(request: &RenderRequest) -> RenderedContent {
         }
     };
 
-    // Parse the page's own <style> CSS inside the boundary and cascade it.
-    let mut css = String::new();
-    extract_css(&dom.root(), &mut css);
-    let sheet = parse_css(&css, security_context.clone()).unwrap_or_else(|_| CitadelStylesheet {
-        rules: Vec::new(),
-        security_context,
-    });
+    let images = std::cell::RefCell::new(Vec::new());
+    let restricted = styles.restricted;
+    let sheet = styles.cascade(external);
+    let hidden = std::cell::RefCell::new(Vec::new());
     let ctx = StyleCtx {
         sheet: &sheet,
+        form: None,
+        controls: &std::cell::Cell::new(0),
+        images: (!restricted).then_some(&images),
+        hidden: &hidden,
+        invalid_form: &std::cell::Cell::new(false),
         vw,
         vh,
     };
@@ -363,6 +486,8 @@ pub fn render_in_isolation(request: &RenderRequest) -> RenderedContent {
         url: request.url.clone(),
         title: dom.get_title(),
         display_list: items,
+        images: images.into_inner(),
+        hidden_fields: hidden.into_inner(),
         width: vw,
         height,
         background,
@@ -554,28 +679,112 @@ fn resolve_content_width(body: &citadel_parser::ComputedStyle, vw: f32, vh: f32)
     candidate.clamp(200.0, vw)
 }
 
-/// Collect the text of every `<style>` element into `out` (parsed as page CSS).
-fn extract_css(handle: &NodeHandle, out: &mut String) {
-    let Ok(node) = handle.read() else { return };
-    match &node.data {
-        NodeData::Element(el) => {
-            if el.local_name().eq_ignore_ascii_case("style") {
-                let mut text = String::new();
-                collect_raw_text(&node.children, &mut text);
-                out.push_str(&text);
-                out.push('\n');
+pub const MAX_SHEETS: usize = 4;
+const MAX_SHEET_BYTES: usize = 256 * 1024;
+
+#[derive(Default)]
+struct PageStyles {
+    links: Vec<String>,
+    // Each None consumes one external response, including failed fetches.
+    sources: Vec<Option<String>>,
+    inline_bytes: usize,
+    restricted: bool,
+}
+
+impl PageStyles {
+    fn collect(&mut self, handle: &NodeHandle) {
+        let Ok(node) = handle.read() else {
+            self.restricted = true;
+            return;
+        };
+        if let NodeData::Element(el) = &node.data {
+            let tag = el.local_name();
+            if matches!(
+                tag,
+                "template" | "script" | "svg" | "math" | "noscript" | "iframe"
+            ) {
                 return;
             }
-            for child in node.children() {
-                extract_css(child, out);
+            if (tag == "meta"
+                && el
+                    .get_attribute("http-equiv")
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("content-security-policy")))
+                || (tag == "base" && el.has_attribute("href"))
+            {
+                self.restricted = true;
+            }
+            if matches!(tag, "style" | "link") {
+                if el.has_attribute("disabled")
+                    || el.get_attribute("media").is_some_and(|m| {
+                        !["", "screen", "all"]
+                            .iter()
+                            .any(|v| m.trim().eq_ignore_ascii_case(v))
+                    })
+                    || el.get_attribute("type").is_some_and(|t| {
+                        !t.trim().is_empty() && !t.trim().eq_ignore_ascii_case("text/css")
+                    })
+                {
+                    return;
+                }
+                if tag == "style" {
+                    let mut css = String::new();
+                    collect_raw_text(&node.children, &mut css);
+                    self.inline_bytes += css.len();
+                    if self.inline_bytes <= 1024 * 1024 && self.sources.len() < 256 {
+                        self.sources.push(Some(css));
+                    }
+                } else if self.links.len() < MAX_SHEETS
+                    && el
+                        .get_attribute("rel")
+                        .is_some_and(|r| r.trim().eq_ignore_ascii_case("stylesheet"))
+                    && !el.has_attribute("integrity")
+                    && !el.has_attribute("crossorigin")
+                    && !el.has_attribute("title")
+                {
+                    if let Some(href) = el.get_attribute("href").filter(|s| {
+                        !s.trim().is_empty()
+                            && s.len() <= MAX_LINK_BYTES
+                            && !s.chars().any(char::is_control)
+                    }) {
+                        self.links.push(href);
+                        self.sources.push(None);
+                    }
+                }
+                return;
             }
         }
-        NodeData::Document => {
-            for child in node.children() {
-                extract_css(child, out);
+        for child in node.children() {
+            self.collect(child);
+        }
+    }
+
+    fn cascade(self, external: Vec<Option<String>>) -> CitadelStylesheet {
+        let security_context = Arc::new(ParserSecurityContext::new(15));
+        let mut rules = Vec::new();
+        let mut remaining = 1024;
+        let mut fetched = external.into_iter();
+        for source in self.sources {
+            let linked = source.is_none();
+            let Some(css) = source.or_else(|| fetched.next().flatten()) else {
+                continue;
+            };
+            // Parse independently so a rejected sheet cannot swallow adjacent rules.
+            if let Ok(sheet) =
+                parse_css(css.trim_start_matches('\u{feff}'), security_context.clone())
+            {
+                if linked {
+                    if sheet.rules.len() > remaining {
+                        continue;
+                    }
+                    remaining -= sheet.rules.len();
+                }
+                rules.extend(sheet.rules);
             }
         }
-        _ => {}
+        CitadelStylesheet {
+            rules,
+            security_context,
+        }
     }
 }
 
@@ -732,9 +941,16 @@ fn collect_text(handle: &NodeHandle, out: &mut String) {
     }
 }
 
-/// Block schemes that can exfiltrate or execute. Returns `None` (blocked) for them.
+/// Upper bound for a link reference and its resolved navigation URL.
+pub const MAX_LINK_BYTES: usize = 8192;
+
+/// Strip unsafe references before the display list crosses the boundary.
 fn sanitize_href(raw: Option<String>, blocked: &mut usize) -> Option<String> {
     let href = raw?;
+    if href.len() > MAX_LINK_BYTES || href.chars().any(char::is_control) {
+        *blocked = blocked.saturating_add(1);
+        return None;
+    }
     let trimmed = href.trim();
     if trimmed.is_empty() {
         return None;
@@ -819,6 +1035,7 @@ fn flush_inline(inline: &mut String, out: &mut Vec<DisplayItem>, style: &BlockSt
         kind: style.kind,
         text,
         href: None,
+        control: None,
         x: 0.0,
         y: 0.0,
         width: 0.0,
@@ -873,6 +1090,7 @@ fn push_link(
         kind: DisplayKind::Link,
         text,
         href,
+        control: None,
         x: 0.0,
         y: 0.0,
         width: 0.0,
@@ -887,6 +1105,94 @@ fn push_link(
         margin_top: 4.0,
         margin_bottom: 4.0,
     });
+}
+
+fn collect_hidden(el: &citadel_parser::dom::Element, ctx: &StyleCtx, before: usize) {
+    let Some((form, _, true)) = ctx.form else {
+        return;
+    };
+    if el.has_attribute("disabled") || el.has_attribute("form") {
+        return;
+    }
+    let name = el.get_attribute("name").unwrap_or_default();
+    if name.is_empty() {
+        return;
+    }
+    let value = el.get_attribute("value").unwrap_or_default();
+    if ctx.controls.get() >= MAX_CONTROLS
+        || name.len() > 256
+        || value.len() > MAX_VALUE_BYTES
+        || name.chars().chain(value.chars()).any(char::is_control)
+    {
+        // Never submit a partial POST when a token cannot be represented.
+        ctx.invalid_form.set(true);
+        return;
+    }
+    ctx.controls.set(ctx.controls.get() + 1);
+    ctx.hidden.borrow_mut().push(HiddenField {
+        form,
+        before,
+        name,
+        value,
+    });
+}
+
+fn control_for(el: &citadel_parser::dom::Element, ctx: &StyleCtx) -> Option<FormControl> {
+    let (form, action, post) = ctx.form?;
+    if ctx.controls.get() >= MAX_CONTROLS
+        || [
+            "disabled",
+            "readonly",
+            "form",
+            "formaction",
+            "formmethod",
+            "formtarget",
+            "formenctype",
+            "hidden",
+        ]
+        .iter()
+        .any(|attr| el.has_attribute(attr))
+    {
+        return None;
+    }
+    let button = el.local_name().eq_ignore_ascii_case("button");
+    let ty = el
+        .get_attribute("type")
+        .unwrap_or_else(|| if button { "submit" } else { "text" }.into());
+    let kind = match ty.to_ascii_lowercase().as_str() {
+        "text" | "search" if !button => ControlKind::Text,
+        "password" if !button && post => ControlKind::Password,
+        "checkbox" if !button => ControlKind::Checkbox {
+            checked: el.has_attribute("checked"),
+        },
+        "submit" => ControlKind::Submit {
+            action: action.to_owned(),
+            post,
+        },
+        _ => return None,
+    };
+    let name = el.get_attribute("name").unwrap_or_default();
+    let value = el.get_attribute("value").unwrap_or_else(|| {
+        if matches!(kind, ControlKind::Checkbox { .. }) {
+            "on".into()
+        } else {
+            String::new()
+        }
+    });
+    if name.len() > 256
+        || value.len() > MAX_VALUE_BYTES
+        || name.chars().chain(value.chars()).any(char::is_control)
+    {
+        return None;
+    }
+    ctx.controls.set(ctx.controls.get() + 1);
+    Some(FormControl {
+        form,
+        name,
+        value,
+        required: el.has_attribute("required"),
+        kind,
+    })
 }
 
 /// Walk the DOM, emitting block-level display items in document order.
@@ -925,9 +1231,115 @@ fn collect_blocks(
                 return;
             }
 
+            if tag == "img" {
+                let mut alt: String = el
+                    .get_attribute("alt")
+                    .unwrap_or_default()
+                    .chars()
+                    .take(256)
+                    .collect();
+                if let Some(images) = ctx.images {
+                    let mut slots = images.borrow_mut();
+                    if slots.len() < MAX_IMAGES {
+                        if let Some(src) = el
+                            .get_attribute("src")
+                            .filter(|s| !s.trim().is_empty() && s.len() <= MAX_LINK_BYTES)
+                        {
+                            slots.push(ImageSlot {
+                                index: out.len(),
+                                src,
+                                rgba: None,
+                            });
+                            if alt.trim().is_empty() {
+                                alt = "[Image]".into();
+                            }
+                        }
+                    }
+                }
+                let style = resolve_block_style(ctx, "p", &[], None, inherited_bold);
+                flush_inline(&mut alt, out, &style);
+                return;
+            }
+
+            if tag == "input"
+                && el
+                    .get_attribute("type")
+                    .is_some_and(|t| t.eq_ignore_ascii_case("hidden"))
+            {
+                collect_hidden(el, ctx, out.len());
+                return;
+            }
+            if tag == "input" || tag == "button" {
+                let Some(control) = control_for(el, ctx) else {
+                    return;
+                };
+                let mut label = el.get_attribute("placeholder").unwrap_or_default();
+                if label.len() > 256 {
+                    label.clear();
+                }
+                if matches!(control.kind, ControlKind::Submit { .. }) {
+                    label = control.value.clone();
+                    if tag == "button" {
+                        label.clear();
+                        for child in node.children() {
+                            collect_text(child, &mut label);
+                        }
+                        label = label.chars().take(256).collect();
+                    }
+                    if label.trim().is_empty() {
+                        label = "Submit".into();
+                    }
+                }
+                if label.trim().is_empty() {
+                    label = control.name.clone();
+                }
+                if label.trim().is_empty() {
+                    label = "Input".into();
+                }
+                let style = resolve_block_style(ctx, "p", &[], None, false);
+                flush_inline(&mut label, out, &style);
+                if let Some(item) = out.last_mut() {
+                    item.control = Some(Box::new(control));
+                }
+                return;
+            }
+
+            // Scope controls to their enclosing form. Never downgrade a POST.
+            let action;
+            let scoped;
+            let start = out.len();
+            let invalid_form = std::cell::Cell::new(false);
+            let ctx = if tag == "form" || (tag == "fieldset" && el.has_attribute("disabled")) {
+                action = el.get_attribute("action").unwrap_or_default();
+                let method = el.get_attribute("method").unwrap_or_else(|| "get".into());
+                let post = method.eq_ignore_ascii_case("post");
+                let enabled = tag == "form"
+                    && ctx.form.is_none()
+                    && (method.eq_ignore_ascii_case("get") || post)
+                    && el
+                        .get_attribute("target")
+                        .is_none_or(|t| t.is_empty() || t.eq_ignore_ascii_case("_self"))
+                    && (!post
+                        || el.get_attribute("enctype").is_none_or(|e| {
+                            e.eq_ignore_ascii_case("application/x-www-form-urlencoded")
+                        }))
+                    && (action.is_empty()
+                        || sanitize_href(Some(action.clone()), blocked).is_some());
+                scoped = StyleCtx {
+                    // A hidden-only form consumes no visual items, but still needs a unique ID.
+                    form: enabled.then_some((ctx.controls.get(), action.as_str(), post)),
+                    invalid_form: &invalid_form,
+                    ..*ctx
+                };
+                &scoped
+            } else {
+                ctx
+            };
+
             // A link element becomes a single sanitized link run.
             if tag == "a" {
                 let href = sanitize_href(el.get_attribute("href"), blocked);
+                drop(node);
                 push_link(handle, href, out, ctx);
                 return;
             }
@@ -939,35 +1351,50 @@ fn collect_blocks(
             let mut inline = String::new();
 
             for child in node.children() {
-                let Ok(child_node) = child.read() else {
-                    *blocked = blocked.saturating_add(1);
-                    continue;
-                };
-                match &child_node.data {
-                    NodeData::Text(t) => inline.push_str(t),
-                    NodeData::Element(child_el) => {
-                        let child_tag = child_el.local_name().to_ascii_lowercase();
-                        if SKIP_TAGS.contains(&child_tag.as_str()) {
-                            *blocked = blocked.saturating_add(1);
-                            continue;
-                        }
-                        if child_tag == "a" {
-                            flush_inline(&mut inline, out, &style);
-                            let href = sanitize_href(child_el.get_attribute("href"), blocked);
-                            push_link(child, href, out, ctx);
-                        } else if INLINE_TAGS.contains(&child_tag.as_str()) {
-                            collect_text(child, &mut inline);
-                        } else {
-                            // Block-level child: flush the current inline run, then recurse.
-                            flush_inline(&mut inline, out, &style);
-                            drop(child_node);
-                            collect_blocks(child, out, blocked, style.bold, ctx);
-                        }
-                    }
-                    _ => {}
-                }
+                collect_child(child, &mut inline, out, blocked, &style, ctx);
             }
             flush_inline(&mut inline, out, &style);
+            if invalid_form.get() {
+                *blocked = blocked.saturating_add(1);
+                out.truncate(start);
+                if let Some((form, _, _)) = ctx.form {
+                    ctx.hidden.borrow_mut().retain(|field| field.form != form);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Keep the enclosing block's style through inline wrappers, but let nested
+/// anchors produce their own sanitized runs instead of flattening them to text.
+fn collect_child(
+    child: &NodeHandle,
+    inline: &mut String,
+    out: &mut Vec<DisplayItem>,
+    blocked: &mut usize,
+    style: &BlockStyle,
+    ctx: &StyleCtx,
+) {
+    let Ok(node) = child.read() else {
+        *blocked = blocked.saturating_add(1);
+        return;
+    };
+    match &node.data {
+        NodeData::Text(t) => inline.push_str(t),
+        NodeData::Element(el) => {
+            let tag = el.local_name().to_ascii_lowercase();
+            if SKIP_TAGS.contains(&tag.as_str()) {
+                *blocked = blocked.saturating_add(1);
+            } else if INLINE_TAGS.contains(&tag.as_str()) {
+                for nested in node.children() {
+                    collect_child(nested, inline, out, blocked, style, ctx);
+                }
+            } else {
+                flush_inline(inline, out, style);
+                drop(node);
+                collect_blocks(child, out, blocked, style.bold, ctx);
+            }
         }
         _ => {}
     }
@@ -1009,4 +1436,109 @@ fn layout_blocks(items: &mut [DisplayItem], content_width: f32) -> (f32, f32) {
 pub async fn spawn_zkvm_renderer(channel: Channel) -> TabResult<()> {
     let renderer = ZkVmRenderer::new(channel);
     renderer.run().await
+}
+
+#[cfg(test)]
+mod stylesheet_tests {
+    use super::*;
+
+    fn page(html: &str) -> RenderRequest {
+        RenderRequest {
+            url: "https://example.org/page".into(),
+            html: html.into(),
+            viewport_width: 800.,
+            enable_scripts: false,
+        }
+    }
+
+    #[test]
+    fn bounded_images_preserve_alt_and_respect_policy() {
+        let img = r#"<img src="/photo.png" alt="Photo">"#;
+        let result = render_in_isolation(&page(&format!("<p>Before</p>{}", img.repeat(6))));
+        assert_eq!(result.images.len(), MAX_IMAGES);
+        assert_eq!(result.images[0].src, "/photo.png");
+        assert_eq!(result.display_list[result.images[0].index].text, "Photo");
+        for restriction in [
+            r#"<base href="/">"#,
+            r#"<meta http-equiv="Content-Security-Policy">"#,
+        ] {
+            let result = render_in_isolation(&page(&format!("{restriction}{img}")));
+            assert!(result.images.is_empty());
+            assert_eq!(result.display_list[0].text, "Photo");
+        }
+    }
+
+    #[test]
+    fn discovery_respects_policy_and_sheet_limits() {
+        let link = r#"<link rel="stylesheet" href="a.css">"#;
+        for restriction in [
+            r#"<base href="/assets/">"#,
+            r#"<meta http-equiv="Content-Security-Policy" content="style-src 'none'">"#,
+        ] {
+            assert!(prepare_page(&page(&format!("{link}{restriction}")))
+                .1
+                .links
+                .is_empty());
+        }
+        let ignored = r#"<link rel="alternate stylesheet" href="a">
+            <link rel="stylesheet" disabled href="b">
+            <link rel="stylesheet" integrity="unsupported" href="c">
+            <link rel="stylesheet" media="print" href="d">
+            <link rel="stylesheet" crossorigin href="e">
+            <link rel="preload" href="f">"#;
+        assert!(prepare_page(&page(ignored)).1.links.is_empty());
+        assert_eq!(
+            prepare_page(&page(&link.repeat(9))).1.links.len(),
+            MAX_SHEETS
+        );
+    }
+
+    #[tokio::test]
+    async fn encrypted_stylesheet_exchange_preserves_source_order_and_fallback() {
+        let request = page(
+            r#"<style>body { background-color: #abcdef; }</style>
+            <link rel="Stylesheet" media="screen" href="first.css">
+            <link rel="stylesheet" href="missing.css">
+            <link rel="stylesheet" href="rejected.css">
+            <style>p { color: #112233; }</style><p>Example</p>"#,
+        );
+        assert_eq!(render_in_isolation(&request).background, [171, 205, 239]);
+        let (mut host, vm) = Channel::new().unwrap();
+        let task = tokio::spawn(spawn_zkvm_renderer(vm));
+        host.send(ChannelMessage::Control {
+            command: "render_with_styles".into(),
+            params: serde_json::to_string(&request).unwrap(),
+        })
+        .await
+        .unwrap();
+        let ChannelMessage::Control { command, params } = host.receive().await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(command, "stylesheet_requests");
+        assert_eq!(
+            serde_json::from_str::<Vec<String>>(&params).unwrap(),
+            ["first.css", "missing.css", "rejected.css"]
+        );
+        let sheets = [
+            Some("body { background-color: #334455; } p { color: #ff0000; font-size: 21px; }"),
+            None,
+            Some("@import 'bad'; body { background-color: #111111; }"),
+        ];
+        host.send(ChannelMessage::Control {
+            command: "stylesheet_data".into(),
+            params: serde_json::to_string(&sheets).unwrap(),
+        })
+        .await
+        .unwrap();
+        let ChannelMessage::Control { command, params } = host.receive().await.unwrap() else {
+            panic!()
+        };
+        assert_eq!(command, "rendered_content");
+        let rendered: RenderedContent = serde_json::from_str(&params).unwrap();
+        assert_eq!(rendered.background, [51, 68, 85]);
+        assert_eq!(rendered.display_list[0].color, [17, 34, 51]);
+        assert_eq!(rendered.display_list[0].font_size, 21.);
+        drop(host);
+        task.await.unwrap().unwrap();
+    }
 }

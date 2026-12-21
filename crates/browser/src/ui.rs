@@ -189,9 +189,30 @@ impl CitadelUI {
         privacy_stats: &PrivacyStats,
         privacy_panel_expanded: bool,
     ) -> Element<'a, Message> {
-        let toolbar = self.create_toolbar(tab_manager, network_config, viewport_info);
+        self.view_snapshot(
+            &tab_manager.get_tab_states(),
+            network_config,
+            renderer,
+            viewport_info,
+            scroll_state,
+            privacy_stats,
+            privacy_panel_expanded,
+        )
+    }
+
+    pub(crate) fn view_snapshot<'a>(
+        &'a self,
+        tab_states: &[citadel_tabs::TabState],
+        network_config: &NetworkConfig,
+        renderer: &'a CitadelRenderer,
+        viewport_info: &ViewportInfo,
+        scroll_state: Option<&ScrollState>,
+        privacy_stats: &PrivacyStats,
+        privacy_panel_expanded: bool,
+    ) -> Element<'a, Message> {
+        let toolbar = self.create_toolbar(network_config, viewport_info);
         let main_content =
-            self.create_content_area(tab_manager, renderer, viewport_info, scroll_state);
+            self.create_content_area(tab_states, renderer, viewport_info, scroll_state);
         let privacy_panel = Self::privacy_scoreboard_view(privacy_stats, privacy_panel_expanded);
 
         let body = Row::new()
@@ -218,7 +239,6 @@ impl CitadelUI {
     /// Create the browser toolbar
     fn create_toolbar(
         &self,
-        _tab_manager: &Arc<TabManager>,
         network_config: &NetworkConfig,
         viewport_info: &ViewportInfo,
     ) -> Element<'_, Message> {
@@ -276,14 +296,14 @@ impl CitadelUI {
     /// Create the main content area
     fn create_content_area<'a>(
         &'a self,
-        tab_manager: &Arc<TabManager>,
+        tab_states: &[citadel_tabs::TabState],
         renderer: &'a CitadelRenderer,
         viewport_info: &ViewportInfo,
         scroll_state: Option<&ScrollState>,
     ) -> Element<'a, Message> {
-        let tabs_bar = self.create_tabs_bar(tab_manager);
+        let tabs_bar = self.create_tabs_bar(tab_states);
         let page_content =
-            self.create_page_content(tab_manager, renderer, viewport_info, scroll_state);
+            self.create_page_content(tab_states, renderer, viewport_info, scroll_state);
 
         Column::new()
             .push(tabs_bar)
@@ -293,9 +313,7 @@ impl CitadelUI {
     }
 
     /// Create the tabs bar
-    fn create_tabs_bar(&self, tab_manager: &Arc<TabManager>) -> Element<'_, Message> {
-        let tab_states = tab_manager.get_tab_states();
-
+    fn create_tabs_bar(&self, tab_states: &[citadel_tabs::TabState]) -> Element<'_, Message> {
         let mut tab_buttons = Row::new().spacing(2);
 
         for tab_state in tab_states {
@@ -316,6 +334,11 @@ impl CitadelUI {
                     .align_items(Alignment::Center),
             )
             .padding(8)
+            .style(if tab_state.is_active {
+                theme::Button::Primary
+            } else {
+                theme::Button::Secondary
+            })
             .on_press(Message::SwitchTab(tab_state.id));
 
             tab_buttons = tab_buttons.push(tab_button);
@@ -334,13 +357,11 @@ impl CitadelUI {
     /// Create the page content area
     fn create_page_content<'a>(
         &'a self,
-        tab_manager: &Arc<TabManager>,
+        tab_states: &[citadel_tabs::TabState],
         renderer: &'a CitadelRenderer,
         viewport_info: &ViewportInfo,
         scroll_state: Option<&ScrollState>,
     ) -> Element<'a, Message> {
-        let tab_states = tab_manager.get_tab_states();
-
         if let Some(active_tab) = tab_states.iter().find(|tab| tab.is_active) {
             // Render content based on the page content state
             match &active_tab.content {

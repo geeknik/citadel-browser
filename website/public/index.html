@@ -1,0 +1,539 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Citadel Browser | Privacy Weaponized</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <style>
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #0a0a0a;
+            color: #e0e0e0;
+        }
+        .gradient-text {
+            background: linear-gradient(90deg, #ff3e3e, #f39237);
+            -webkit-background-clip: text;
+            background-clip: text;
+            color: transparent;
+        }
+        .feature-card {
+            transition: all 0.3s ease;
+            border: 1px solid #2d2d2d;
+        }
+        .feature-card:hover {
+            transform: translateY(-5px);
+            border-color: #ff3e3e;
+            box-shadow: 0 10px 20px rgba(255, 62, 62, 0.1);
+        }
+        .bg-grid {
+            background-image:
+                linear-gradient(rgba(26, 26, 26, 0.5) 1px, transparent 1px),
+                linear-gradient(90deg, rgba(26, 26, 26, 0.5) 1px, transparent 1px);
+            background-size: 20px 20px;
+        }
+        .blur-bg {
+            backdrop-filter: blur(20px);
+            -webkit-backdrop-filter: blur(20px);
+        }
+    </style>
+</head>
+<body class="bg-black text-gray-200">
+    <!-- Navigation -->
+    <nav class="fixed w-full bg-black bg-opacity-80 blur-bg z-50 border-b border-gray-800">
+        <div class="container mx-auto px-6 py-4">
+            <div class="flex justify-between items-center">
+                <div class="flex items-center">
+                    <span class="text-2xl font-bold gradient-text">𝗖𝗜𝗧𝗔𝗗𝗘𝗟</span>
+                </div>
+                <div class="hidden md:flex space-x-8">
+                    <a href="#features" class="text-gray-300 hover:text-white font-medium">Features</a>
+                    <a href="#architecture" class="text-gray-300 hover:text-white font-medium">Architecture</a>
+                    <a href="#mission" class="text-gray-300 hover:text-white font-medium">Mission</a>
+                    <a href="#roadmap" class="text-gray-300 hover:text-white font-medium">Roadmap</a>
+                </div>
+                <div>
+                    <a href="https://github.com/geeknik/citadel-browser" class="hidden md:inline-block bg-gray-800 hover:bg-gray-700 text-white font-semibold py-2 px-4 rounded-lg transition">
+                        <i class="fab fa-github mr-2"></i>GitHub
+                    </a>
+                </div>
+            </div>
+        </div>
+    </nav>
+
+    <!-- Hero Section -->
+    <div class="pt-28 pb-20 bg-grid">
+        <div class="container mx-auto px-6 max-w-5xl">
+            <div class="text-center mb-16">
+                <h1 class="text-6xl md:text-7xl font-extrabold mb-6">
+                    <span class="text-white">𝗖𝗜𝗧𝗔𝗗𝗘𝗟</span>
+                </h1>
+                <p class="text-3xl font-bold mb-4 text-gray-300">Privacy is not a feature.</p>
+                <p class="text-3xl font-bold mb-8 gradient-text">It's the entire fucking point.</p>
+                <p class="text-xl text-gray-400 mb-10 max-w-3xl mx-auto">
+                    A from-scratch browser engine engineered to obliterate tracking, crush fingerprinting, and restore user sovereignty with extreme technical precision.
+                </p>
+                <div class="flex flex-col sm:flex-row justify-center space-y-4 sm:space-y-0 sm:space-x-6">
+                    <a href="#download" class="bg-gradient-to-r from-red-600 to-orange-500 hover:from-red-700 hover:to-orange-600 text-white font-bold py-3 px-8 rounded-lg transition-all">
+                        Download Alpha
+                    </a>
+                    <a href="#features" class="bg-gray-800 hover:bg-gray-700 text-gray-200 font-bold py-3 px-8 rounded-lg transition-all">
+                        View Features
+                    </a>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <main>
+        <!-- Features Section -->
+        <section id="features" class="py-20">
+            <div class="container mx-auto px-6 max-w-5xl">
+                <h2 class="text-4xl font-bold mb-12 text-center text-white">𝗣𝗿𝗶𝘃𝗮𝗰𝘆 𝗘𝗻𝗴𝗶𝗻𝗲𝗲𝗿𝗶𝗻𝗴</h2>
+
+                <div class="grid md:grid-cols-2 lg:grid-cols-3 gap-8">
+                    <!-- Feature 1 -->
+                    <div class="feature-card bg-gray-900 rounded-xl p-6">
+                        <div class="text-red-500 text-4xl mb-4">
+                            <i class="fas fa-shield-alt"></i>
+                        </div>
+                        <h3 class="text-xl font-bold mb-3 text-white">𝗧𝗿𝗮𝗰𝗸𝗲𝗿 𝗡𝗲𝘂𝘁𝗿𝗮𝗹𝗶𝘇𝗮𝘁𝗶𝗼𝗻</h3>
+                        <p class="text-gray-400">
+                            Dynamic blocklists + machine learning detection that annihilates even the most persistent tracking attempts.
+                        </p>
+                    </div>
+
+                    <!-- Feature 2 -->
+                    <div class="feature-card bg-gray-900 rounded-xl p-6">
+                        <div class="text-red-500 text-4xl mb-4">
+                            <i class="fas fa-fingerprint"></i>
+                        </div>
+                        <h3 class="text-xl font-bold mb-3 text-white">𝗔𝗻𝘁𝗶-𝗙𝗶𝗻𝗴𝗲𝗿𝗽𝗿𝗶𝗻𝘁𝗶𝗻𝗴</h3>
+                        <p class="text-gray-400">
+                            Canvas fingerprinting prevention, hardware API restriction, and tactical noise injection to mask your digital identity.
+                        </p>
+                    </div>
+
+                    <!-- Feature 3 -->
+                    <div class="feature-card bg-gray-900 rounded-xl p-6">
+                        <div class="text-red-500 text-4xl mb-4">
+                            <i class="fas fa-lock"></i>
+                        </div>
+                        <h3 class="text-xl font-bold mb-3 text-white">𝗛𝗮𝗿𝗱𝗰𝗼𝗿𝗲 𝗦𝗮𝗻𝗱𝗯𝗼𝘅𝗶𝗻𝗴</h3>
+                        <p class="text-gray-400">
+                            Per-site process isolation with strict content security policies and cross-site data access prevention.
+                        </p>
+                    </div>
+
+                    <!-- Feature 4 -->
+                    <div class="feature-card bg-gray-900 rounded-xl p-6">
+                        <div class="text-red-500 text-4xl mb-4">
+                            <i class="fas fa-network-wired"></i>
+                        </div>
+                        <h3 class="text-xl font-bold mb-3 text-white">𝗡𝗲𝘁𝘄𝗼𝗿𝗸 𝗣𝗿𝗶𝘃𝗮𝗰𝘆</h3>
+                        <p class="text-gray-400">
+                            User-controlled DNS resolution, minimal HTTP headers, and connection fingerprint randomization.
+                        </p>
+                    </div>
+
+                    <!-- Feature 5 -->
+                    <div class="feature-card bg-gray-900 rounded-xl p-6">
+                        <div class="text-red-500 text-4xl mb-4">
+                            <i class="fas fa-cookie-bite"></i>
+                        </div>
+                        <h3 class="text-xl font-bold mb-3 text-white">𝗖𝗼𝗼𝗸𝗶𝗲 𝗖𝗼𝗻𝘁𝗿𝗼𝗹</h3>
+                        <p class="text-gray-400">
+                            First-party isolation, automatic expiration, and granular user-controlled storage permissions.
+                        </p>
+                    </div>
+
+                    <!-- Feature 6 -->
+                    <div class="feature-card bg-gray-900 rounded-xl p-6">
+                        <div class="text-red-500 text-4xl mb-4">
+                            <i class="fas fa-user-shield"></i>
+                        </div>
+                        <h3 class="text-xl font-bold mb-3 text-white">𝗨𝘀𝗲𝗿 𝗦𝗼𝘃𝗲𝗿𝗲𝗶𝗴𝗻𝘁𝘆</h3>
+                        <p class="text-gray-400">
+                            Granular privacy controls, transparent data logs, and one-click protection escalation.
+                        </p>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- Architecture Section -->
+        <section id="architecture" class="py-20 bg-gray-950">
+            <div class="container mx-auto px-6 max-w-5xl">
+                <h2 class="text-4xl font-bold mb-12 text-center text-white">𝗔𝗿𝗰𝗵𝗶𝘁𝗲𝗰𝘁𝘂𝗿𝗮𝗹 𝗖𝗼𝗺𝗽𝗼𝗻𝗲𝗻𝘁𝘀</h2>
+
+                <div class="grid md:grid-cols-2 gap-12">
+                    <div class="bg-gray-900 rounded-xl p-8 border border-gray-800">
+                        <h3 class="text-2xl font-bold mb-6 text-white">𝗣𝗮𝗿𝘀𝗲𝗿 𝗟𝗮𝘆𝗲𝗿</h3>
+                        <ul class="space-y-4 text-gray-400">
+                            <li class="flex items-start">
+                                <span class="text-red-500 mr-3 mt-1"><i class="fas fa-check-circle"></i></span>
+                                <span><strong class="text-gray-300">Weaponized HTML/CSS/JS parsing</strong> with injection-proof design and malformed input termination protocols</span>
+                            </li>
+                            <li class="flex items-start">
+                                <span class="text-red-500 mr-3 mt-1"><i class="fas fa-check-circle"></i></span>
+                                <span><strong class="text-gray-300">Attack surface minimization</strong> through careful API implementation and selective standard support</span>
+                            </li>
+                            <li class="flex items-start">
+                                <span class="text-red-500 mr-3 mt-1"><i class="fas fa-check-circle"></i></span>
+                                <span><strong class="text-gray-300">Security-first input handling</strong> designed to fail closed rather than open when encountering edge cases</span>
+                            </li>
+                        </ul>
+                    </div>
+
+                    <div class="bg-gray-900 rounded-xl p-8 border border-gray-800">
+                        <h3 class="text-2xl font-bold mb-6 text-white">𝗝𝗮𝘃𝗮𝗦𝗰𝗿𝗶𝗽𝘁 𝗘𝗻𝗴𝗶𝗻𝗲</h3>
+                        <ul class="space-y-4 text-gray-400">
+                            <li class="flex items-start">
+                                <span class="text-red-500 mr-3 mt-1"><i class="fas fa-check-circle"></i></span>
+                                <span><strong class="text-gray-300">Hardcore sandbox environment</strong> with surgically removed tracking APIs and privacy-preserving execution</span>
+                            </li>
+                            <li class="flex items-start">
+                                <span class="text-red-500 mr-3 mt-1"><i class="fas fa-check-circle"></i></span>
+                                <span><strong class="text-gray-300">Performance-optimized execution</strong> that doesn't sacrifice security for convenience</span>
+                            </li>
+                            <li class="flex items-start">
+                                <span class="text-red-500 mr-3 mt-1"><i class="fas fa-check-circle"></i></span>
+                                <span><strong class="text-gray-300">Zero external data transmission</strong> capabilities for scripts that attempt to exfiltrate user data</span>
+                            </li>
+                        </ul>
+                    </div>
+
+                    <div class="bg-gray-900 rounded-xl p-8 border border-gray-800">
+                        <h3 class="text-2xl font-bold mb-6 text-white">𝗡𝗲𝘁𝘄𝗼𝗿𝗸𝗶𝗻𝗴 𝗟𝗮𝘆𝗲𝗿</h3>
+                        <ul class="space-y-4 text-gray-400">
+                            <li class="flex items-start">
+                                <span class="text-red-500 mr-3 mt-1"><i class="fas fa-check-circle"></i></span>
+                                <span><strong class="text-gray-300">User-controlled DNS resolution</strong> with local cache by default and no reliance on third-party DNS services</span>
+                            </li>
+                            <li class="flex items-start">
+                                <span class="text-red-500 mr-3 mt-1"><i class="fas fa-check-circle"></i></span>
+                                <span><strong class="text-gray-300">HTTPS-or-die approach</strong> that defaults to secure connections and hardens TLS implementation</span>
+                            </li>
+                            <li class="flex items-start">
+                                <span class="text-red-500 mr-3 mt-1"><i class="fas fa-check-circle"></i></span>
+                                <span><strong class="text-gray-300">Connection fingerprint randomization</strong> to prevent server-side tracking and correlation</span>
+                            </li>
+                        </ul>
+                    </div>
+
+                    <div class="bg-gray-900 rounded-xl p-8 border border-gray-800">
+                        <h3 class="text-2xl font-bold mb-6 text-white">𝗨𝘀𝗲𝗿 𝗜𝗻𝘁𝗲𝗿𝗳𝗮𝗰𝗲</h3>
+                        <ul class="space-y-4 text-gray-400">
+                            <li class="flex items-start">
+                                <span class="text-red-500 mr-3 mt-1"><i class="fas fa-check-circle"></i></span>
+                                <span><strong class="text-gray-300">Granular privacy controls</strong> that give users complete visibility and authority over their data</span>
+                            </li>
+                            <li class="flex items-start">
+                                <span class="text-red-500 mr-3 mt-1"><i class="fas fa-check-circle"></i></span>
+                                <span><strong class="text-gray-300">Transparent data transmission logs</strong> showing exactly what information websites are attempting to access</span>
+                            </li>
+                            <li class="flex items-start">
+                                <span class="text-red-500 mr-3 mt-1"><i class="fas fa-check-circle"></i></span>
+                                <span><strong class="text-gray-300">Vertical tabs by default</strong> for improved usability and efficient screen space utilization</span>
+                            </li>
+                        </ul>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- Mission Section -->
+        <section id="mission" class="py-20">
+            <div class="container mx-auto px-6 max-w-4xl">
+                <h2 class="text-4xl font-bold mb-12 text-center text-white">𝗢𝘂𝗿 𝗠𝗶𝘀𝘀𝗶𝗼𝗻</h2>
+
+                <div class="bg-gray-900 rounded-xl p-8 border border-gray-700 mb-12">
+                    <p class="text-xl text-gray-300 mb-6 leading-relaxed">
+                        Citadel isn't just a browser engine—it's a declaration of digital human rights. We're built for those who understand that privacy is not a luxury—it's a fundamental necessity.
+                    </p>
+                    <p class="text-xl text-gray-300 mb-6 leading-relaxed">
+                        In an era where users are treated as products and their data harvested without consent, we're taking a scorched-earth approach to browser privacy that makes surveillance capitalism weep.
+                    </p>
+                    <p class="text-xl gradient-text font-bold">
+                        Open-source. Uncompromising. Zero-tracking. Future-proof.
+                    </p>
+                </div>
+
+                <div class="grid md:grid-cols-3 gap-6 text-center">
+                    <div class="p-6">
+                        <div class="text-red-500 text-4xl mb-4">
+                            <i class="fas fa-lock"></i>
+                        </div>
+                        <h3 class="text-xl font-bold mb-3 text-white">𝗦𝗲𝗰𝘂𝗿𝗶𝘁𝘆 𝗮𝘀 𝗮 𝗟𝗶𝗳𝗲𝘀𝘁𝘆𝗹𝗲</h3>
+                        <p class="text-gray-400">
+                            Privacy isn't just a feature. It's the entire point of our existence.
+                        </p>
+                    </div>
+
+                    <div class="p-6">
+                        <div class="text-red-500 text-4xl mb-4">
+                            <i class="fas fa-fist-raised"></i>
+                        </div>
+                        <h3 class="text-xl font-bold mb-3 text-white">𝗩𝗮𝗻𝗴𝘂𝗮𝗿𝗱 𝗼𝗳 𝗔𝘂𝘁𝗼𝗻𝗼𝗺𝘆</h3>
+                        <p class="text-gray-400">
+                            Zero compromise on user control over their digital experience.
+                        </p>
+                    </div>
+
+                    <div class="p-6">
+                        <div class="text-red-500 text-4xl mb-4">
+                            <i class="fas fa-crown"></i>
+                        </div>
+                        <h3 class="text-xl font-bold mb-3 text-white">𝗨𝘀𝗲𝗿 𝗦𝗼𝘃𝗲𝗿𝗲𝗶𝗴𝗻𝘁𝘆</h3>
+                        <p class="text-gray-400">
+                            Users control their data with no forced third-party dependencies.
+                        </p>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- Roadmap Section -->
+        <section id="roadmap" class="py-20 bg-gray-950">
+            <div class="container mx-auto px-6 max-w-5xl">
+                <h2 class="text-4xl font-bold mb-12 text-center text-white">𝗥𝗼𝗮𝗱𝗺𝗮𝗽</h2>
+
+                <div class="space-y-12">
+                    <div class="flex flex-col md:flex-row">
+                        <div class="md:w-1/4 flex flex-col items-center mb-6 md:mb-0">
+                            <div class="w-12 h-12 bg-red-500 rounded-full flex items-center justify-center text-white text-xl font-bold">1</div>
+                            <div class="h-full w-1 bg-red-500 mt-2 hidden md:block"></div>
+                        </div>
+                        <div class="md:w-3/4 bg-gray-900 rounded-xl p-6 border border-gray-800">
+                            <h3 class="text-2xl font-bold mb-4 text-white">Alpha Stage</h3>
+                            <p class="text-gray-400 mb-4">Core engine implementation with fundamental privacy protections:</p>
+                            <ul class="space-y-2 text-gray-400">
+                                <li class="flex items-start">
+                                    <span class="text-green-500 mr-2"><i class="fas fa-check"></i></span>
+                                    <span>Parser and JavaScript engine with tracking API removal</span>
+                                </li>
+                                <li class="flex items-start">
+                                    <span class="text-green-500 mr-2"><i class="fas fa-check"></i></span>
+                                    <span>Basic networking layer with HTTPS enforcement</span>
+                                </li>
+                                <li class="flex items-start">
+                                    <span class="text-yellow-500 mr-2"><i class="fas fa-clock"></i></span>
+                                    <span>Initial fingerprinting protection implementation</span>
+                                </li>
+                            </ul>
+                        </div>
+                    </div>
+
+                    <div class="flex flex-col md:flex-row">
+                        <div class="md:w-1/4 flex flex-col items-center mb-6 md:mb-0">
+                            <div class="w-12 h-12 bg-red-500 rounded-full flex items-center justify-center text-white text-xl font-bold">2</div>
+                            <div class="h-full w-1 bg-red-500 mt-2 hidden md:block"></div>
+                        </div>
+                        <div class="md:w-3/4 bg-gray-900 rounded-xl p-6 border border-gray-800">
+                            <h3 class="text-2xl font-bold mb-4 text-white">Beta Stage</h3>
+                            <p class="text-gray-400 mb-4">Enhanced protection and performance improvements:</p>
+                            <ul class="space-y-2 text-gray-400">
+                                <li class="flex items-start">
+                                    <span class="text-yellow-500 mr-2"><i class="fas fa-clock"></i></span>
+                                    <span>Machine learning tracker detection</span>
+                                </li>
+                                <li class="flex items-start">
+                                    <span class="text-yellow-500 mr-2"><i class="fas fa-clock"></i></span>
+                                    <span>Advanced fingerprinting countermeasures</span>
+                                </li>
+                                <li class="flex items-start">
+                                    <span class="text-yellow-500 mr-2"><i class="fas fa-clock"></i></span>
+                                    <span>User interface with privacy controls and real-time tracking visualization</span>
+                                </li>
+                            </ul>
+                        </div>
+                    </div>
+
+                    <div class="flex flex-col md:flex-row">
+                        <div class="md:w-1/4 flex flex-col items-center mb-6 md:mb-0">
+                            <div class="w-12 h-12 bg-red-500 rounded-full flex items-center justify-center text-white text-xl font-bold">3</div>
+                            <div class="h-full w-1 bg-red-500 mt-2 hidden md:block"></div>
+                        </div>
+                        <div class="md:w-3/4 bg-gray-900 rounded-xl p-6 border border-gray-800">
+                            <h3 class="text-2xl font-bold mb-4 text-white">Release Stage</h3>
+                            <p class="text-gray-400 mb-4">Fully-featured browser with comprehensive privacy protection:</p>
+                            <ul class="space-y-2 text-gray-400">
+                                <li class="flex items-start">
+                                    <span class="text-yellow-500 mr-2"><i class="fas fa-clock"></i></span>
+                                    <span>Complete engine integration with all privacy modules</span>
+                                </li>
+                                <li class="flex items-start">
+                                    <span class="text-yellow-500 mr-2"><i class="fas fa-clock"></i></span>
+                                    <span>Cross-platform support (desktop and mobile)</span>
+                                </li>
+                                <li class="flex items-start">
+                                    <span class="text-yellow-500 mr-2"><i class="fas fa-clock"></i></span>
+                                    <span>Extension API with strict privacy requirements</span>
+                                </li>
+                            </ul>
+                        </div>
+                    </div>
+
+                    <div class="flex flex-col md:flex-row">
+                        <div class="md:w-1/4 flex flex-col items-center">
+                            <div class="w-12 h-12 bg-red-500 rounded-full flex items-center justify-center text-white text-xl font-bold">4</div>
+                        </div>
+                        <div class="md:w-3/4 bg-gray-900 rounded-xl p-6 border border-gray-800">
+                            <h3 class="text-2xl font-bold mb-4 text-white">Future Expansion</h3>
+                            <p class="text-gray-400 mb-4">Beyond the horizon:</p>
+                            <ul class="space-y-2 text-gray-400">
+                                <li class="flex items-start">
+                                    <span class="text-yellow-500 mr-2"><i class="fas fa-clock"></i></span>
+                                    <span>Advanced threat intelligence integration</span>
+                                </li>
+                                <li class="flex items-start">
+                                    <span class="text-yellow-500 mr-2"><i class="fas fa-clock"></i></span>
+                                    <span>Privacy-preserving cloud syncing (optional)</span>
+                                </li>
+                                <li class="flex items-start">
+                                    <span class="text-yellow-500 mr-2"><i class="fas fa-clock"></i></span>
+                                    <span>Enhanced OS integration with system-wide privacy controls</span>
+                                </li>
+                            </ul>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <!-- Download/CTA Section -->
+        <section id="download" class="py-20 bg-gradient-to-b from-black to-gray-900">
+            <div class="container mx-auto px-6 max-w-4xl text-center">
+                <h2 class="text-4xl font-bold mb-6 text-white">𝗝𝗼𝗶𝗻 𝘁𝗵𝗲 𝗣𝗿𝗶𝘃𝗮𝗰𝘆 𝗥𝗲𝘃𝗼𝗹𝘂𝘁𝗶𝗼𝗻</h2>
+                <p class="text-xl text-gray-400 mb-10 max-w-3xl mx-auto">
+                    Citadel is currently in early alpha. Help us build a more private, more secure web experience for everyone.
+                </p>
+
+                <div class="grid md:grid-cols-3 gap-6 mb-12">
+                    <div class="bg-gray-900 rounded-xl p-6 border border-gray-800">
+                        <div class="text-4xl mb-4">
+                            <i class="fab fa-github text-white"></i>
+                        </div>
+                        <h3 class="text-xl font-bold mb-3 text-white">𝗖𝗼𝗻𝘁𝗿𝗶𝗯𝘂𝘁𝗲</h3>
+                        <p class="text-gray-400 mb-4">Fork our repository, contribute code, and help build a truly private browser engine.</p>
+                        <a href="https://github.com/geeknik/citadel-browser" class="inline-block bg-gray-800 hover:bg-gray-700 text-white font-semibold py-2 px-4 rounded-lg transition mt-4">
+                            <i class="fab fa-github mr-2"></i>GitHub
+                        </a>
+                    </div>
+
+                    <div class="bg-gray-900 rounded-xl p-6 border border-gray-800">
+                        <div class="text-4xl mb-4">
+                            <i class="fas fa-bug text-white"></i>
+                        </div>
+                        <h3 class="text-xl font-bold mb-3 text-white">𝗧𝗲𝘀𝘁 𝗔𝗹𝗽𝗵𝗮</h3>
+                        <p class="text-gray-400 mb-4">Try the alpha build, report bugs, and help shape the future of browser privacy.</p>
+                        <a href="#" class="inline-block bg-gray-800 hover:bg-gray-700 text-white font-semibold py-2 px-4 rounded-lg transition mt-4">
+                            <i class="fas fa-download mr-2"></i>Download Alpha
+                        </a>
+                    </div>
+
+                    <div class="bg-gray-900 rounded-xl p-6 border border-gray-800">
+                        <div class="text-4xl mb-4">
+                            <i class="fas fa-bullhorn text-white"></i>
+                        </div>
+                        <h3 class="text-xl font-bold mb-3 text-white">𝗦𝗽𝗿𝗲𝗮𝗱 𝘁𝗵𝗲 𝗪𝗼𝗿𝗱</h3>
+                        <p class="text-gray-400 mb-4">Help us grow the community of privacy-focused users and developers.</p>
+                        <div class="flex justify-center space-x-3 mt-4">
+                            <a href="#" class="text-gray-400 hover:text-white transition"><i class="fab fa-twitter text-xl"></i></a>
+                            <a href="#" class="text-gray-400 hover:text-white transition"><i class="fab fa-mastodon text-xl"></i></a>
+                            <a href="#" class="text-gray-400 hover:text-white transition"><i class="fab fa-reddit text-xl"></i></a>
+                        </div>
+                    </div>
+                </div>
+
+                <a href="https://github.com/geeknik/citadel-browser" class="inline-block bg-gradient-to-r from-red-600 to-orange-500 hover:from-red-700 hover:to-orange-600 text-white font-bold py-4 px-10 rounded-lg text-xl transition-all">
+                    <i class="fab fa-github mr-2"></i>View on GitHub
+                </a>
+            </div>
+        </section>
+    </main>
+
+    <footer class="bg-black py-16 border-t border-gray-800">
+        <div class="container mx-auto px-6">
+            <div class="flex flex-col md:flex-row justify-between mb-12">
+                <div class="mb-10 md:mb-0">
+                    <span class="text-3xl font-bold gradient-text">𝗖𝗜𝗧𝗔𝗗𝗘𝗟</span>
+                    <p class="text-gray-500 mt-3 max-w-md">
+                        A browser engine engineered to demolish tracking, neutralize fingerprinting, and restore user privacy with extreme technical precision.
+                    </p>
+                </div>
+
+                <div class="grid grid-cols-2 md:grid-cols-3 gap-10">
+                    <div>
+                        <h4 class="text-white font-bold mb-4">Project</h4>
+                        <ul class="space-y-2 text-gray-400">
+                            <li><a href="#" class="hover:text-white transition">About</a></li>
+                            <li><a href="#" class="hover:text-white transition">Documentation</a></li>
+                            <li><a href="#" class="hover:text-white transition">Roadmap</a></li>
+                            <li><a href="#" class="hover:text-white transition">Contributors</a></li>
+                        </ul>
+                    </div>
+
+                    <div>
+                        <h4 class="text-white font-bold mb-4">Community</h4>
+                        <ul class="space-y-2 text-gray-400">
+                            <li><a href="#" class="hover:text-white transition">GitHub</a></li>
+                            <li><a href="#" class="hover:text-white transition">Forum</a></li>
+                            <li><a href="#" class="hover:text-white transition">Chat</a></li>
+                            <li><a href="#" class="hover:text-white transition">Events</a></li>
+                        </ul>
+                    </div>
+
+                    <div>
+                        <h4 class="text-white font-bold mb-4">Resources</h4>
+                        <ul class="space-y-2 text-gray-400">
+                            <li><a href="#" class="hover:text-white transition">Blog</a></li>
+                            <li><a href="#" class="hover:text-white transition">Privacy Guide</a></li>
+                            <li><a href="#" class="hover:text-white transition">Security Info</a></li>
+                            <li><a href="#" class="hover:text-white transition">Press Kit</a></li>
+                        </ul>
+                    </div>
+                </div>
+            </div>
+
+            <div class="border-t border-gray-800 pt-8 flex flex-col md:flex-row justify-between items-center">
+                <p class="text-gray-500 mb-6 md:mb-0">© 2025 Citadel Browser. Open-source. Uncompromising. Zero-tracking.</p>
+
+                <div class="flex space-x-6">
+                    <a href="#" class="text-gray-500 hover:text-white transition"><i class="fab fa-github"></i></a>
+                    <a href="#" class="text-gray-500 hover:text-white transition"><i class="fab fa-twitter"></i></a>
+                    <a href="#" class="text-gray-500 hover:text-white transition"><i class="fab fa-mastodon"></i></a>
+                    <a href="#" class="text-gray-500 hover:text-white transition"><i class="fab fa-reddit"></i></a>
+                </div>
+            </div>
+        </div>
+    </footer>
+
+    <script>
+        // Add smooth scrolling for anchor links
+        document.querySelectorAll('a[href^="#"]').forEach(anchor => {
+            anchor.addEventListener('click', function (e) {
+                e.preventDefault();
+                document.querySelector(this.getAttribute('href')).scrollIntoView({
+                    behavior: 'smooth'
+                });
+            });
+        });
+
+        // Add scroll event listener for navbar
+        window.addEventListener('scroll', function() {
+            const nav = document.querySelector('nav');
+            if (window.scrollY > 50) {
+                nav.classList.add('border-b', 'border-gray-800');
+            } else {
+                nav.classList.remove('border-b', 'border-gray-800');
+            }
+        });
+    </script>
+    <!-- Fathom - beautiful, simple website analytics -->
+    <script src="https://cdn.usefathom.com/script.js" data-site="XQLDZZJZ" defer></script>
+    <!-- / Fathom -->
+</body>
+</html>
