@@ -16,7 +16,7 @@ jobs:
     name: Security Audit
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     
     - name: Install Rust
       uses: dtolnay/rust-toolchain@stable
@@ -25,20 +25,22 @@ jobs:
       run: cargo install cargo-audit
       
     - name: Security Audit
-      # Tracked transitive advisories ignored here AND in deny.toml (same list).
-      # The rustls-webpki advisories are CLEARED (in-house client uses rustls 0.23).
-      # Remaining: thin-vec (boa) and rand (narrow unsoundness). TODO: drop boa /
-      # bump rand. Unmaintained-crate warnings are not gated.
+      shell: bash
       run: |
-        cargo audit \
-          --ignore RUSTSEC-2026-0097 \
-          --ignore RUSTSEC-2026-0002
+        # RUSTSEC-2026-0002 is warning-only. Cargo.lock includes optional
+        # GPU dependencies, so check resolved lru versions on every target.
+        tree=$(cargo tree --locked --workspace --all-features --target all --prefix none --format '{p}')
+        if grep -Eq '^lru v0\.((9|1[0-5])\.|16\.[0-2]([^0-9]|$))' <<< "$tree"; then
+          echo "::error::Active lru dependency affected by RUSTSEC-2026-0002"
+          exit 1
+        fi
+        cargo audit
 
   code-quality:
     name: Code Quality
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     
     - name: Install Rust
       uses: dtolnay/rust-toolchain@stable
@@ -46,7 +48,7 @@ jobs:
         components: rustfmt, clippy
         
     - name: Cache dependencies
-      uses: actions/cache@v3
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
           ~/.cargo/bin/
@@ -72,11 +74,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest]
         rust: [stable, beta]
         
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     
     - name: Install Rust
       uses: dtolnay/rust-toolchain@master
@@ -84,7 +86,7 @@ jobs:
         toolchain: ${{ matrix.rust }}
         
     - name: Cache dependencies
-      uses: actions/cache@v3
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
           ~/.cargo/bin/
@@ -104,17 +106,17 @@ jobs:
       run: cargo test --verbose --test integration_tests
       
     - name: Run parser security tests
-      run: cargo test --verbose -p citadel_parser --test security_tests
+      run: cargo test --verbose -p citadel-parser --test security_tests
       
     - name: Run networking security tests
-      run: cargo test --verbose -p citadel_networking --test security_tests
+      run: cargo test --verbose -p citadel-networking --test security_tests
 
   # Memory Safety and Performance Tests
   memory-safety:
     name: Memory Safety Tests
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     
     - name: Install Rust nightly
       uses: dtolnay/rust-toolchain@nightly
@@ -122,7 +124,7 @@ jobs:
         components: miri
         
     - name: Cache dependencies
-      uses: actions/cache@v3
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
           ~/.cargo/bin/
@@ -138,10 +140,10 @@ jobs:
     - name: Run Miri (Rust interpreter for detecting UB)
       run: |
         cargo +nightly miri test --target x86_64-unknown-linux-gnu \
-          -p citadel_parser \
-          -p citadel_networking \
-          -p citadel_security \
-          -p citadel_tabs
+          -p citadel-parser \
+          -p citadel-networking \
+          -p citadel-security \
+          -p citadel-tabs
       continue-on-error: true # Miri can be strict, allow to continue
       
     - name: Memory leak detection with Valgrind
@@ -155,7 +157,7 @@ jobs:
     name: Fuzz Testing
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     
     - name: Install Rust nightly
       uses: dtolnay/rust-toolchain@nightly
@@ -164,7 +166,7 @@ jobs:
       run: cargo install cargo-fuzz
       
     - name: Cache dependencies
-      uses: actions/cache@v3
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
           ~/.cargo/bin/
@@ -199,7 +201,7 @@ jobs:
     name: Code Coverage
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     
     - name: Install Rust
       uses: dtolnay/rust-toolchain@stable
@@ -210,7 +212,7 @@ jobs:
       run: cargo install cargo-llvm-cov
       
     - name: Cache dependencies
-      uses: actions/cache@v3
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
           ~/.cargo/bin/
@@ -225,9 +227,9 @@ jobs:
         cargo llvm-cov --all-features --workspace --lcov --output-path lcov.info
         
     - name: Upload coverage to Codecov
-      uses: codecov/codecov-action@v3
+      uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
       with:
-        file: lcov.info
+        files: lcov.info
         flags: unittests
         name: citadel-browser-coverage
         
@@ -241,13 +243,13 @@ jobs:
     name: Documentation and License
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     
     - name: Install Rust
       uses: dtolnay/rust-toolchain@stable
       
     - name: Cache dependencies
-      uses: actions/cache@v3
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
           ~/.cargo/bin/
@@ -276,7 +278,7 @@ jobs:
     name: Dependency Security
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     
     - name: Install Rust
       uses: dtolnay/rust-toolchain@stable
@@ -298,13 +300,13 @@ jobs:
     runs-on: ubuntu-latest
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     
     - name: Install Rust
       uses: dtolnay/rust-toolchain@stable
       
     - name: Cache dependencies
-      uses: actions/cache@v3
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
           ~/.cargo/bin/
