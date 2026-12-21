@@ -76,11 +76,6 @@ impl Default for ViewportContext {
 struct LayoutCacheEntry {
     layout_result: LayoutResult,
     timestamp: Instant,
-    access_count: usize,
-    #[allow(dead_code)] // Will be used when implementing layout cache invalidation
-    dom_hash: u64,
-    #[allow(dead_code)] // Will be used when implementing layout cache invalidation
-    css_hash: u64,
 }
 
 /// Dirty tracking for incremental layout updates
@@ -133,7 +128,6 @@ pub struct CitadelLayoutEngine {
     /// Node mapping between DOM and Taffy
     node_map: HashMap<u32, NodeId>, // DOM node ID -> Taffy node ID
     /// Reverse mapping for lookups
-    taffy_map: HashMap<NodeId, u32>, // Taffy node ID -> DOM node ID
     /// Text measurement context
     text_measurement: TextMeasurement,
     /// Viewport context for CSS calculations
@@ -235,7 +229,6 @@ impl CitadelLayoutEngine {
             taffy: TaffyTree::new(),
             security_context,
             node_map: HashMap::new(),
-            taffy_map: HashMap::new(),
             text_measurement: TextMeasurement::default(),
             viewport_context: ViewportContext::default(),
             layout_cache: HashMap::new(),
@@ -264,7 +257,6 @@ impl CitadelLayoutEngine {
             taffy: TaffyTree::new(),
             security_context,
             node_map: HashMap::new(),
-            taffy_map: HashMap::new(),
             text_measurement,
             viewport_context: ViewportContext::default(),
             layout_cache: HashMap::new(),
@@ -287,7 +279,6 @@ impl CitadelLayoutEngine {
             taffy: TaffyTree::new(),
             security_context,
             node_map: HashMap::new(),
-            taffy_map: HashMap::new(),
             text_measurement,
             viewport_context,
             layout_cache: HashMap::new(),
@@ -340,7 +331,7 @@ impl CitadelLayoutEngine {
             self.compute_full_layout(dom, stylesheet, viewport_size.clone(), start_time)?;
 
         // Cache the result
-        self.cache_layout_result(cache_key, layout_result.clone(), dom_hash, css_hash);
+        self.cache_layout_result(cache_key, layout_result.clone());
 
         // Update hashes for next comparison
         self.last_dom_hash = Some(dom_hash);
@@ -440,7 +431,6 @@ impl CitadelLayoutEngine {
         // Create new Taffy instance to clear all state
         self.taffy = TaffyTree::new();
         self.node_map.clear();
-        self.taffy_map.clear();
 
         // Clear dirty tracking
         self.dirty_tracker.dirty_nodes.clear();
@@ -791,16 +781,6 @@ impl CitadelLayoutEngine {
             style.grid_auto_flow = self.parse_grid_auto_flow(auto_flow);
         }
 
-        if let Some(_auto_rows) = &computed.grid_auto_rows {
-            // TODO: Implement when Taffy API is stable
-            tracing::debug!("Grid auto-rows parsing not fully implemented yet");
-        }
-
-        if let Some(_auto_columns) = &computed.grid_auto_columns {
-            // TODO: Implement when Taffy API is stable
-            tracing::debug!("Grid auto-columns parsing not fully implemented yet");
-        }
-
         // Grid item properties
         if let Some(grid_row) = &computed.grid_row {
             style.grid_row = self.parse_grid_line(grid_row);
@@ -855,23 +835,6 @@ impl CitadelLayoutEngine {
                 }
             }
             None => Dimension::Auto,
-        }
-    }
-
-    /// Convert CSS length value to Taffy LengthPercentageAuto
-    #[allow(dead_code)] // Will be used when implementing advanced CSS dimension handling
-    fn convert_dimension_auto(&self, length: &Option<LengthValue>) -> LengthPercentageAuto {
-        match length {
-            Some(length_val) => match length_val {
-                LengthValue::Auto => LengthPercentageAuto::Auto,
-                LengthValue::Percent(pct) => LengthPercentageAuto::Percent(*pct / 100.0),
-                _ => {
-                    let px_value =
-                        self.convert_to_pixels(length_val, &self.text_measurement.base_font_size);
-                    LengthPercentageAuto::Length(px_value)
-                }
-            },
-            None => LengthPercentageAuto::Auto,
         }
     }
 
@@ -966,7 +929,6 @@ impl CitadelLayoutEngine {
     /// Register mapping between DOM node and Taffy node
     fn register_node_mapping(&mut self, dom_id: u32, taffy_id: NodeId) {
         self.node_map.insert(dom_id, taffy_id);
-        self.taffy_map.insert(taffy_id, dom_id);
     }
 
     /// Get the root Taffy node
@@ -1111,13 +1073,11 @@ impl CitadelLayoutEngine {
         let base_size = std::mem::size_of::<Self>();
         let node_map_size =
             self.node_map.len() * (std::mem::size_of::<u32>() + std::mem::size_of::<NodeId>());
-        let taffy_map_size =
-            self.taffy_map.len() * (std::mem::size_of::<NodeId>() + std::mem::size_of::<u32>());
         let text_measurement_size = std::mem::size_of::<TextMeasurement>()
             + self.text_measurement.char_widths.len()
                 * (std::mem::size_of::<char>() + std::mem::size_of::<f32>());
 
-        let total_bytes = base_size + node_map_size + taffy_map_size + text_measurement_size;
+        let total_bytes = base_size + node_map_size + text_measurement_size;
         // Convert to KB, ensuring minimum of 1 KB
         std::cmp::max(1, total_bytes / 1024)
     }
@@ -1140,13 +1100,6 @@ impl CitadelLayoutEngine {
             "column dense" => taffy::GridAutoFlow::ColumnDense,
             _ => taffy::GridAutoFlow::Row,
         }
-    }
-
-    /// Parse grid auto size (auto-rows/auto-columns) - simplified implementation
-    #[allow(dead_code)] // Will be used when implementing CSS Grid layout
-    fn parse_grid_auto_size(&self, _auto_size: &str) -> Vec<taffy::NonRepeatedTrackSizingFunction> {
-        // Simplified: return empty vector for now
-        Vec::new()
     }
 
     /// Parse grid line (grid-row/grid-column)
@@ -1237,24 +1190,6 @@ impl CitadelLayoutEngine {
             _ => {
                 // Invalid, use defaults
             }
-        }
-    }
-
-    /// Parse simple length value for grid parsing
-    #[allow(dead_code)] // Will be used when implementing fallback CSS value parsing
-    fn parse_length_value_simple(&self, value: &str) -> Option<LengthValue> {
-        if value.ends_with("px") {
-            let px_str = &value[..value.len() - 2];
-            px_str.parse::<f32>().ok().map(LengthValue::Px)
-        } else if value.ends_with("%") {
-            let pct_str = &value[..value.len() - 1];
-            pct_str.parse::<f32>().ok().map(LengthValue::Percent)
-        } else if value == "auto" {
-            Some(LengthValue::Auto)
-        } else if value == "0" {
-            Some(LengthValue::Zero)
-        } else {
-            None
         }
     }
 }
@@ -1456,7 +1391,6 @@ impl CitadelLayoutEngine {
     fn check_cache(&mut self, cache_key: u64) -> Option<LayoutResult> {
         if let Some(cache_entry) = self.layout_cache.get_mut(&cache_key) {
             // Update access tracking
-            cache_entry.access_count += 1;
             cache_entry.timestamp = Instant::now();
 
             // Clone the result for return
@@ -1467,13 +1401,7 @@ impl CitadelLayoutEngine {
     }
 
     /// Cache layout result with LRU eviction
-    fn cache_layout_result(
-        &mut self,
-        cache_key: u64,
-        layout_result: LayoutResult,
-        dom_hash: u64,
-        css_hash: u64,
-    ) {
+    fn cache_layout_result(&mut self, cache_key: u64, layout_result: LayoutResult) {
         // Evict old entries if cache is full
         if self.layout_cache.len() >= self.max_cache_entries {
             self.evict_lru_cache_entries();
@@ -1483,9 +1411,6 @@ impl CitadelLayoutEngine {
         let cache_entry = LayoutCacheEntry {
             layout_result,
             timestamp: Instant::now(),
-            access_count: 1,
-            dom_hash,
-            css_hash,
         };
 
         self.layout_cache.insert(cache_key, cache_entry);

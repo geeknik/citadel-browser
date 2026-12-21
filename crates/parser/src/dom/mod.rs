@@ -446,16 +446,3 @@ impl Dom {
         count
     }
 }
-
-// Example of creating a minimal DOM (e.g., for testing or empty documents)
-#[allow(dead_code)] // Keep function for potential use even if not called directly here
-fn create_minimal_dom() -> Result<Dom, DomError> {
-    let dom = Dom::new();
-    let _metrics = dom.metrics.clone();
-    let _security_context = dom.security_context.clone();
-
-    // You could add elements to the DOM here if needed
-    Ok(dom)
-}
-
-// Potentially re-export or define common DOM interfaces/traits here
