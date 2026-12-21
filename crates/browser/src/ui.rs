@@ -245,7 +245,7 @@ impl CitadelUI {
         let navigation_buttons = Row::new()
             .push(button("←").padding(8).on_press(Message::GoBack))
             .push(button("→").padding(8).on_press(Message::GoForward))
-            .push(button("⟳").padding(8).on_press(Message::RefreshTab))
+            .push(button("Reload").padding(8).on_press(Message::RefreshTab))
             .spacing(4);
 
         let address_bar = text_input("Enter URL...", &self.address_bar_value)
@@ -282,10 +282,10 @@ impl CitadelUI {
     /// Create privacy level indicator
     fn create_privacy_indicator(&self, network_config: &NetworkConfig) -> Element<'_, Message> {
         let (indicator_text, indicator_color) = match network_config.privacy_level {
-            PrivacyLevel::Maximum => ("🛡️ MAX", Color::from_rgb(0.0, 0.8, 0.0)),
-            PrivacyLevel::High => ("🛡️ HIGH", Color::from_rgb(0.0, 0.6, 0.8)),
-            PrivacyLevel::Balanced => ("🛡️ BAL", Color::from_rgb(0.8, 0.6, 0.0)),
-            PrivacyLevel::Custom => ("🛡️ CUSTOM", Color::from_rgb(0.6, 0.6, 0.6)),
+            PrivacyLevel::Maximum => ("Privacy · Max", Color::from_rgb(0.0, 0.8, 0.0)),
+            PrivacyLevel::High => ("Privacy · High", Color::from_rgb(0.0, 0.6, 0.8)),
+            PrivacyLevel::Balanced => ("Privacy · Balanced", Color::from_rgb(0.8, 0.6, 0.0)),
+            PrivacyLevel::Custom => ("Privacy · Custom", Color::from_rgb(0.6, 0.6, 0.6)),
         };
 
         button(text(indicator_text).style(indicator_color))
@@ -575,7 +575,7 @@ impl CitadelUI {
                     )
                     .push(Space::with_height(20))
                     .push(
-                        text("⚠️ ALPHA SOFTWARE - USE AT YOUR OWN RISK ⚠️")
+                        text("ALPHA SOFTWARE - USE AT YOUR OWN RISK")
                             .size(14)
                             .style(Color::from_rgb(1.0, 0.6, 0.0)),
                     )
@@ -593,7 +593,7 @@ impl CitadelUI {
                     )
                     .push(Space::with_height(10))
                     .push(
-                        text("🛡️ Zero-Knowledge Virtual Machine tab isolation enabled")
+                        text("Zero-Knowledge Virtual Machine tab isolation enabled")
                             .size(12)
                             .style(Color::from_rgb(0.0, 0.6, 0.8)),
                     )
@@ -608,7 +608,7 @@ impl CitadelUI {
 
     /// Create zoom controls for the toolbar
     fn create_zoom_controls(&self, viewport_info: &ViewportInfo) -> Element<'_, Message> {
-        let zoom_out_button = button("🔍−")
+        let zoom_out_button = button("−")
             .padding(4)
             .on_press(Message::ZoomOut)
             .style(theme::Button::Secondary);
@@ -617,12 +617,12 @@ impl CitadelUI {
             .size(12)
             .style(Color::from_rgb(0.2, 0.6, 0.9));
 
-        let zoom_in_button = button("🔍+")
+        let zoom_in_button = button("+")
             .padding(4)
             .on_press(Message::ZoomIn)
             .style(theme::Button::Secondary);
 
-        let zoom_reset_button = button("🎯")
+        let zoom_reset_button = button("Reset")
             .padding(4)
             .on_press(Message::ZoomReset)
             .style(theme::Button::Secondary);
