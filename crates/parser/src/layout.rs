@@ -78,17 +78,6 @@ struct LayoutCacheEntry {
     timestamp: Instant,
 }
 
-/// Dirty tracking for incremental layout updates
-#[derive(Debug, Clone, Default)]
-struct DirtyTracker {
-    /// Nodes that need layout recomputation
-    dirty_nodes: std::collections::HashSet<u32>,
-    /// Viewport regions that need updates
-    dirty_regions: Vec<LayoutRect>,
-    /// CSS properties that changed
-    dirty_properties: HashMap<u32, Vec<String>>,
-}
-
 /// Performance monitoring for layout operations
 #[derive(Debug, Clone)]
 struct PerformanceMonitor {
@@ -127,7 +116,6 @@ pub struct CitadelLayoutEngine {
     security_context: Arc<SecurityContext>,
     /// Node mapping between DOM and Taffy
     node_map: HashMap<u32, NodeId>, // DOM node ID -> Taffy node ID
-    /// Reverse mapping for lookups
     /// Text measurement context
     text_measurement: TextMeasurement,
     /// Viewport context for CSS calculations
@@ -136,16 +124,10 @@ pub struct CitadelLayoutEngine {
     layout_cache: HashMap<u64, LayoutCacheEntry>,
     /// Maximum cache size in entries
     max_cache_entries: usize,
-    /// Dirty tracking for incremental updates
-    dirty_tracker: DirtyTracker,
     /// Performance monitoring
     performance_monitor: PerformanceMonitor,
     /// Viewport culling enabled flag
     viewport_culling_enabled: bool,
-    /// Last DOM content hash for change detection
-    last_dom_hash: Option<u64>,
-    /// Last CSS hash for change detection
-    last_css_hash: Option<u64>,
 }
 
 /// Simple layout rectangle
@@ -233,11 +215,8 @@ impl CitadelLayoutEngine {
             viewport_context: ViewportContext::default(),
             layout_cache: HashMap::new(),
             max_cache_entries: 100, // Configurable cache size
-            dirty_tracker: DirtyTracker::default(),
             performance_monitor: PerformanceMonitor::default(),
             viewport_culling_enabled: true,
-            last_dom_hash: None,
-            last_css_hash: None,
         }
     }
 
@@ -261,11 +240,8 @@ impl CitadelLayoutEngine {
             viewport_context: ViewportContext::default(),
             layout_cache: HashMap::new(),
             max_cache_entries: 100,
-            dirty_tracker: DirtyTracker::default(),
             performance_monitor: PerformanceMonitor::default(),
             viewport_culling_enabled: true,
-            last_dom_hash: None,
-            last_css_hash: None,
         }
     }
 
@@ -283,11 +259,8 @@ impl CitadelLayoutEngine {
             viewport_context,
             layout_cache: HashMap::new(),
             max_cache_entries: 100,
-            dirty_tracker: DirtyTracker::default(),
             performance_monitor: PerformanceMonitor::default(),
             viewport_culling_enabled: true,
-            last_dom_hash: None,
-            last_css_hash: None,
         }
     }
 
@@ -312,30 +285,12 @@ impl CitadelLayoutEngine {
 
         self.performance_monitor.cache_hit_ratio = self.performance_monitor.cache_hit_ratio * 0.9; // Decrease for cache miss
 
-        // Detect changes for incremental updates
-        let dom_hash = self.hash_dom(dom);
-        let css_hash = self.hash_stylesheet(stylesheet);
-        let needs_full_rebuild = self.should_rebuild_layout(dom_hash, css_hash);
-
-        if !needs_full_rebuild {
-            // Try incremental update
-            if let Ok(incremental_result) =
-                self.compute_incremental_layout(dom, stylesheet, &viewport_size)
-            {
-                return Ok(incremental_result);
-            }
-        }
-
         // Full layout computation
         let layout_result =
             self.compute_full_layout(dom, stylesheet, viewport_size.clone(), start_time)?;
 
         // Cache the result
         self.cache_layout_result(cache_key, layout_result.clone());
-
-        // Update hashes for next comparison
-        self.last_dom_hash = Some(dom_hash);
-        self.last_css_hash = Some(css_hash);
 
         // Update performance metrics
         self.update_performance_metrics(&layout_result, start_time.elapsed());
@@ -383,59 +338,11 @@ impl CitadelLayoutEngine {
         Ok(layout_result)
     }
 
-    /// Attempt incremental layout update for small changes
-    fn compute_incremental_layout(
-        &mut self,
-        _dom: &Dom,
-        _stylesheet: &CitadelStylesheet,
-        viewport_size: &LayoutSize,
-    ) -> ParserResult<LayoutResult> {
-        // Check if we have dirty regions to update
-        if self.dirty_tracker.dirty_nodes.is_empty() {
-            return Err(ParserError::LayoutError(
-                "No incremental update needed".to_string(),
-            ));
-        }
-
-        // Update only dirty nodes
-        for &dirty_node_id in &self.dirty_tracker.dirty_nodes {
-            if let Some(&taffy_node) = self.node_map.get(&dirty_node_id) {
-                // Recompute style for this node
-                // This is a simplified incremental update
-                self.taffy
-                    .compute_layout(
-                        taffy_node,
-                        Size {
-                            width: AvailableSpace::Definite(viewport_size.width),
-                            height: AvailableSpace::Definite(viewport_size.height),
-                        },
-                    )
-                    .map_err(|e| {
-                        ParserError::LayoutError(format!("Incremental layout error: {:?}", e))
-                    })?;
-            }
-        }
-
-        // Extract updated results
-        let layout_result = self.extract_layout_results(_dom, viewport_size)?;
-
-        // Clear dirty tracking
-        self.dirty_tracker.dirty_nodes.clear();
-        self.dirty_tracker.dirty_regions.clear();
-
-        Ok(layout_result)
-    }
-
     /// Clear previous layout state
     fn clear_layout(&mut self) {
         // Create new Taffy instance to clear all state
         self.taffy = TaffyTree::new();
         self.node_map.clear();
-
-        // Clear dirty tracking
-        self.dirty_tracker.dirty_nodes.clear();
-        self.dirty_tracker.dirty_regions.clear();
-        self.dirty_tracker.dirty_properties.clear();
     }
 
     /// Build Taffy layout tree from DOM
@@ -1376,15 +1283,6 @@ impl CitadelLayoutEngine {
         }
 
         hasher.finish()
-    }
-
-    /// Check if we should rebuild layout completely
-    fn should_rebuild_layout(&self, dom_hash: u64, css_hash: u64) -> bool {
-        // Rebuild if this is the first layout or if major changes detected
-        self.last_dom_hash.is_none()
-            || self.last_css_hash.is_none()
-            || self.last_dom_hash != Some(dom_hash)
-            || self.last_css_hash != Some(css_hash)
     }
 
     /// Check cache for existing layout result
