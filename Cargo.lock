@@ -782,7 +782,7 @@ dependencies = [
 
 [[package]]
 name = "citadel-antifingerprint"
-version = "0.0.2-alpha"
+version = "0.3.0-alpha.1"
 dependencies = [
  "anyhow",
  "citadel-security",
@@ -806,7 +806,7 @@ dependencies = [
 
 [[package]]
 name = "citadel-browser"
-version = "0.0.2-alpha"
+version = "0.3.0-alpha.1"
 dependencies = [
  "chrono",
  "citadel-networking",
@@ -850,7 +850,7 @@ dependencies = [
 
 [[package]]
 name = "citadel-networking"
-version = "0.0.2-alpha"
+version = "0.3.0-alpha.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -873,7 +873,7 @@ dependencies = [
 
 [[package]]
 name = "citadel-parser"
-version = "0.0.2-alpha"
+version = "0.3.0-alpha.1"
 dependencies = [
  "ammonia",
  "anyhow",
@@ -905,7 +905,7 @@ dependencies = [
 
 [[package]]
 name = "citadel-security"
-version = "0.0.2-alpha"
+version = "0.3.0-alpha.1"
 dependencies = [
  "log",
  "rand 0.8.8",
@@ -918,7 +918,7 @@ dependencies = [
 
 [[package]]
 name = "citadel-tabs"
-version = "0.0.2-alpha"
+version = "0.3.0-alpha.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -941,7 +941,7 @@ dependencies = [
 
 [[package]]
 name = "citadel-zkvm"
-version = "0.0.2-alpha"
+version = "0.3.0-alpha.1"
 dependencies = [
  "aes-gcm",
  "bincode",

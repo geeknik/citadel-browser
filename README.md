@@ -6,7 +6,7 @@ A from-scratch browser engine engineered to obliterate tracking, crush fingerpri
 
 ## ⚠️ ALPHA SOFTWARE DISCLAIMER ⚠️
 
-**Version: 0.0.2-alpha**
+**Development version 0.3.0-alpha.1**
 
 🚨 **THIS IS ALPHA SOFTWARE - USE AT YOUR OWN RISK** 🚨
 
