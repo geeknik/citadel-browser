@@ -28,6 +28,12 @@ pub struct Dom {
     // Potentially add QuirksMode or other document-level properties here
 }
 
+impl Default for Dom {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Dom {
     /// Creates a new, empty DOM with a root document node.
     pub fn new() -> Self {
@@ -61,10 +67,11 @@ impl Dom {
     /// Appends text content to a parent node.
     pub fn append_text(&mut self, parent: &NodeHandle, text: String) {
         if let Ok(mut parent_node) = parent.write() {
-            let text_node =
-                crate::dom::node::Node::create_new(crate::dom::node::NodeData::Text(text.clone()));
-            parent_node.children.push(text_node);
-            self.metrics.add_text_content(text.len());
+            let len = text.len();
+            parent_node
+                .children
+                .push(Node::create_new(NodeData::Text(text)));
+            self.metrics.add_text_content(len);
         }
     }
 
@@ -125,7 +132,6 @@ impl Dom {
         let node = self
             .document_node_handle
             .read()
-            .ok()
             .expect("Failed to get read lock on document node")
             .clone();
         node
@@ -253,31 +259,31 @@ impl Dom {
 
     /// Find element by ID (JavaScript getElementById support)
     pub fn get_element_by_id(&self, id: &str) -> Option<NodeHandle> {
-        self.find_element_by_id_recursive(&self.document_node_handle, id)
+        Self::find_first(&self.document_node_handle, &|node| {
+            Self::attribute(node, "id") == Some(id)
+        })
     }
 
-    /// Recursively search for element by ID
-    fn find_element_by_id_recursive(
-        &self,
-        node_handle: &NodeHandle,
-        target_id: &str,
-    ) -> Option<NodeHandle> {
-        if let Ok(node) = node_handle.read() {
-            // Check if this element has the target ID
-            if let Some(element_id) = node.element_id() {
-                if element_id == target_id {
-                    return Some(node_handle.clone());
-                }
-            }
+    fn attribute<'a>(node: &'a Node, name: &str) -> Option<&'a str> {
+        node.element_attributes()?
+            .iter()
+            .find(|attr| attr.name.local.as_ref() == name)
+            .map(|attr| attr.value.as_str())
+    }
 
-            // Search children
-            for child in &node.children {
-                if let Some(found) = self.find_element_by_id_recursive(child, target_id) {
-                    return Some(found);
-                }
-            }
+    fn has_class(node: &Node, name: &str) -> bool {
+        Self::attribute(node, "class")
+            .is_some_and(|classes| classes.split_whitespace().any(|class| class == name))
+    }
+
+    fn find_first(handle: &NodeHandle, matches: &impl Fn(&Node) -> bool) -> Option<NodeHandle> {
+        let node = handle.read().ok()?;
+        if matches(&node) {
+            return Some(handle.clone());
         }
-        None
+        node.children
+            .iter()
+            .find_map(|child| Self::find_first(child, matches))
     }
 
     /// Find elements by tag name (basic querySelector support)
@@ -325,8 +331,7 @@ impl Dom {
     ) {
         if let Ok(node) = node_handle.read() {
             // Check if this element has the target class
-            let classes = node.class_list();
-            if classes.contains(&target_class.to_string()) {
+            if Self::has_class(&node, target_class) {
                 results.push(node_handle.clone());
             }
 
@@ -337,36 +342,29 @@ impl Dom {
         }
     }
 
-    /// Basic querySelector implementation (ID and tag name only for now)
+    /// Return the first matching element in document order.
     pub fn query_selector(&self, selector: &str) -> Option<NodeHandle> {
-        if selector.starts_with('#') {
-            // ID selector
-            let id = &selector[1..];
+        if let Some(id) = selector.strip_prefix('#') {
             self.get_element_by_id(id)
-        } else if selector.starts_with('.') {
-            // Class selector - return first match
-            let class_name = &selector[1..];
-            self.get_elements_by_class_name(class_name)
-                .into_iter()
-                .next()
+        } else if let Some(class) = selector.strip_prefix('.') {
+            Self::find_first(&self.document_node_handle, &|node| {
+                Self::has_class(node, class)
+            })
         } else {
-            // Tag selector - return first match
-            self.get_elements_by_tag_name(selector).into_iter().next()
+            Self::find_first(&self.document_node_handle, &|node| {
+                node.tag_name()
+                    .is_some_and(|tag| tag.eq_ignore_ascii_case(selector))
+            })
         }
     }
 
     /// Basic querySelectorAll implementation
     pub fn query_selector_all(&self, selector: &str) -> Vec<NodeHandle> {
-        if selector.starts_with('#') {
-            // ID selector - return at most one element
-            let id = &selector[1..];
+        if let Some(id) = selector.strip_prefix('#') {
             self.get_element_by_id(id).into_iter().collect()
-        } else if selector.starts_with('.') {
-            // Class selector
-            let class_name = &selector[1..];
-            self.get_elements_by_class_name(class_name)
+        } else if let Some(class) = selector.strip_prefix('.') {
+            self.get_elements_by_class_name(class)
         } else {
-            // Tag selector
             self.get_elements_by_tag_name(selector)
         }
     }
@@ -403,12 +401,12 @@ impl Dom {
 
     /// Get the document's body element
     pub fn get_body(&self) -> Option<NodeHandle> {
-        self.get_elements_by_tag_name("body").into_iter().next()
+        self.query_selector("body")
     }
 
     /// Get the document's head element
     pub fn get_head(&self) -> Option<NodeHandle> {
-        self.get_elements_by_tag_name("head").into_iter().next()
+        self.query_selector("head")
     }
 
     /// Add element to the document (append to body if it exists, otherwise to root)

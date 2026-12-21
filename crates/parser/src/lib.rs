@@ -206,7 +206,8 @@ pub fn compute_layout(
     viewport_height: f32,
 ) -> ParserResult<LayoutResult> {
     let security_context = Arc::new(security::SecurityContext::new(10));
-    let mut layout_engine = layout::CitadelLayoutEngine::new(security_context);
+    // This engine is used once, so caching would only clone the result.
+    let mut layout_engine = layout::CitadelLayoutEngine::new_with_cache_size(security_context, 0);
 
     let viewport_size = layout::LayoutSize::new(viewport_width, viewport_height);
     layout_engine.compute_layout(dom, stylesheet, viewport_size)

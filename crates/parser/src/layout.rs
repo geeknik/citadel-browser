@@ -15,7 +15,7 @@ use taffy::{
 };
 
 use crate::css::{CitadelStylesheet, ComputedStyle, DisplayType, LengthValue};
-use crate::dom::{Dom, Node};
+use crate::dom::{Dom, Node, NodeData};
 use crate::error::{ParserError, ParserResult};
 use crate::security::SecurityContext;
 
@@ -114,6 +114,7 @@ pub struct CitadelLayoutEngine {
     taffy: TaffyTree,
     /// Security context
     security_context: Arc<SecurityContext>,
+    root_node: Option<NodeId>,
     /// Node mapping between DOM and Taffy
     node_map: HashMap<u32, NodeId>, // DOM node ID -> Taffy node ID
     /// Text measurement context
@@ -179,7 +180,7 @@ pub struct LayoutResult {
 }
 
 /// Metrics for layout computation
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct LayoutMetrics {
     pub nodes_processed: usize,
     pub layout_time_ms: u32,
@@ -190,26 +191,13 @@ pub struct LayoutMetrics {
     pub viewport_intersections: usize,
 }
 
-impl Default for LayoutMetrics {
-    fn default() -> Self {
-        Self {
-            nodes_processed: 0,
-            layout_time_ms: 0,
-            memory_used_kb: 0,
-            cache_hits: 0,
-            cache_misses: 0,
-            nodes_culled: 0,
-            viewport_intersections: 0,
-        }
-    }
-}
-
 impl CitadelLayoutEngine {
     /// Create a new layout engine with performance optimizations
     pub fn new(security_context: Arc<SecurityContext>) -> Self {
         Self {
             taffy: TaffyTree::new(),
             security_context,
+            root_node: None,
             node_map: HashMap::new(),
             text_measurement: TextMeasurement::default(),
             viewport_context: ViewportContext::default(),
@@ -235,6 +223,7 @@ impl CitadelLayoutEngine {
         Self {
             taffy: TaffyTree::new(),
             security_context,
+            root_node: None,
             node_map: HashMap::new(),
             text_measurement,
             viewport_context: ViewportContext::default(),
@@ -254,6 +243,7 @@ impl CitadelLayoutEngine {
         Self {
             taffy: TaffyTree::new(),
             security_context,
+            root_node: None,
             node_map: HashMap::new(),
             text_measurement,
             viewport_context,
@@ -274,7 +264,9 @@ impl CitadelLayoutEngine {
         let start_time = Instant::now();
 
         // Generate cache key based on DOM, CSS, and viewport
-        let cache_key = self.generate_cache_key(dom, stylesheet, &viewport_size);
+        self.viewport_context.width = viewport_size.width;
+        self.viewport_context.height = viewport_size.height;
+        let cache_key = self.generate_cache_key(dom, stylesheet, &viewport_size)?;
 
         // Check cache first
         if let Some(cached_result) = self.check_cache(cache_key) {
@@ -283,14 +275,17 @@ impl CitadelLayoutEngine {
             return Ok(cached_result);
         }
 
-        self.performance_monitor.cache_hit_ratio = self.performance_monitor.cache_hit_ratio * 0.9; // Decrease for cache miss
+        self.performance_monitor.cache_hit_ratio *= 0.9; // Decrease for cache miss
 
         // Full layout computation
-        let layout_result =
-            self.compute_full_layout(dom, stylesheet, viewport_size.clone(), start_time)?;
+        let mut layout_result =
+            self.compute_full_layout(dom, stylesheet, viewport_size, start_time)?;
+        layout_result.cache_key = cache_key;
 
         // Cache the result
-        self.cache_layout_result(cache_key, layout_result.clone());
+        if self.max_cache_entries > 0 {
+            self.cache_layout_result(cache_key, layout_result.clone());
+        }
 
         // Update performance metrics
         self.update_performance_metrics(&layout_result, start_time.elapsed());
@@ -312,10 +307,6 @@ impl CitadelLayoutEngine {
         // Build Taffy tree from DOM with viewport culling
         self.build_taffy_tree(dom, stylesheet)?;
 
-        // Update viewport context
-        self.viewport_context.width = viewport_size.width;
-        self.viewport_context.height = viewport_size.height;
-
         // Compute layout with viewport constraints
         let root_node = self.get_root_node()?;
 
@@ -333,7 +324,6 @@ impl CitadelLayoutEngine {
 
         let elapsed = start_time.elapsed();
         layout_result.metrics.layout_time_ms = elapsed.as_millis() as u32;
-        layout_result.cache_key = self.generate_cache_key(dom, stylesheet, &viewport_size);
 
         Ok(layout_result)
     }
@@ -342,32 +332,27 @@ impl CitadelLayoutEngine {
     fn clear_layout(&mut self) {
         // Create new Taffy instance to clear all state
         self.taffy = TaffyTree::new();
+        self.root_node = None;
         self.node_map.clear();
     }
 
     /// Build Taffy layout tree from DOM
     fn build_taffy_tree(&mut self, dom: &Dom, stylesheet: &CitadelStylesheet) -> ParserResult<()> {
-        // Check security limits before building
-        let node_count = self.count_dom_nodes(dom);
-        self.check_security_limits(node_count)?;
-
-        let root = dom.root();
-        if let Ok(root_guard) = root.read() {
-            self.build_node_recursive(&*root_guard, dom, stylesheet)?;
-        }
+        let root = dom
+            .document_node_handle
+            .read()
+            .map_err(|_| ParserError::LayoutError("Cannot read document root".into()))?;
+        let style = self.compute_node_styles(&root, stylesheet);
+        self.root_node = Some(self.build_node_recursive(&root, &style, stylesheet)?);
         Ok(())
     }
 
-    /// Recursively build Taffy nodes from DOM nodes
     fn build_node_recursive(
         &mut self,
         dom_node: &Node,
-        dom: &Dom,
+        computed_style: &ComputedStyle,
         stylesheet: &CitadelStylesheet,
     ) -> ParserResult<NodeId> {
-        // Get computed styles for this node
-        let computed_style = self.compute_node_styles(dom_node, stylesheet);
-
         // Skip nodes with display: none
         if computed_style.display == DisplayType::None {
             // Create a zero-sized node for consistency
@@ -387,62 +372,50 @@ impl CitadelLayoutEngine {
 
         // Viewport culling optimization
         if self.viewport_culling_enabled {
-            if let Some(estimated_bounds) = self.estimate_node_bounds(dom_node, stylesheet) {
-                let viewport_size = LayoutSize {
-                    width: self.viewport_context.width,
-                    height: self.viewport_context.height,
-                };
+            let estimated_bounds = self.estimate_node_bounds(computed_style);
+            let viewport_size = LayoutSize {
+                width: self.viewport_context.width,
+                height: self.viewport_context.height,
+            };
 
-                if !self.intersects_viewport(&estimated_bounds, &viewport_size) {
-                    // Create a minimal node for out-of-viewport elements
-                    let taffy_node = self
-                        .taffy
-                        .new_leaf(Style {
-                            display: taffy::Display::None,
-                            ..Style::default()
-                        })
-                        .map_err(|e| {
-                            ParserError::LayoutError(format!(
-                                "Failed to create culled node: {:?}",
-                                e
-                            ))
-                        })?;
+            if !self.intersects_viewport(&estimated_bounds, &viewport_size) {
+                // Create a minimal node for out-of-viewport elements
+                let taffy_node = self
+                    .taffy
+                    .new_leaf(Style {
+                        display: taffy::Display::None,
+                        ..Style::default()
+                    })
+                    .map_err(|e| {
+                        ParserError::LayoutError(format!("Failed to create culled node: {:?}", e))
+                    })?;
 
-                    self.register_node_mapping(dom_node.id(), taffy_node);
-                    return Ok(taffy_node);
-                }
+                self.register_node_mapping(dom_node.id(), taffy_node);
+                return Ok(taffy_node);
             }
         }
 
         // Create Taffy style from computed style
-        let taffy_style = self.convert_to_taffy_style(&computed_style);
+        let taffy_style = self.convert_to_taffy_style(computed_style);
 
-        // Get children that should participate in layout
-        let mut layout_children = Vec::new();
-        for child_handle in dom_node.children() {
-            if let Ok(child_guard) = child_handle.read() {
-                if self.should_participate_in_layout(&*child_guard, stylesheet) {
-                    layout_children.push(child_handle);
-                }
+        let mut child_ids = Vec::new();
+        for handle in dom_node.children() {
+            let child = handle
+                .read()
+                .map_err(|_| ParserError::LayoutError("Cannot read layout child".into()))?;
+            let style = self.compute_node_styles(&child, stylesheet);
+            if style.display != DisplayType::None {
+                child_ids.push(self.build_node_recursive(&child, &style, stylesheet)?);
             }
         }
 
-        let taffy_node = if layout_children.is_empty() {
+        let taffy_node = if child_ids.is_empty() {
             // Leaf node - measure text content if present
             let measured_style = self.apply_text_measurement(taffy_style, dom_node);
             self.taffy.new_leaf(measured_style).map_err(|e| {
                 ParserError::LayoutError(format!("Failed to create leaf node: {:?}", e))
             })?
         } else {
-            // Parent node - create children first
-            let mut child_ids = Vec::new();
-            for child_handle in layout_children {
-                if let Ok(child_guard) = child_handle.read() {
-                    let child_id = self.build_node_recursive(&*child_guard, dom, stylesheet)?;
-                    child_ids.push(child_id);
-                }
-            }
-
             self.taffy
                 .new_with_children(taffy_style, &child_ids)
                 .map_err(|e| {
@@ -463,18 +436,9 @@ impl CitadelLayoutEngine {
         stylesheet.compute_styles(tag_name, &classes, id.as_deref())
     }
 
-    /// Check if a node should participate in layout
-    fn should_participate_in_layout(&self, node: &Node, stylesheet: &CitadelStylesheet) -> bool {
-        let computed_style = self.compute_node_styles(node, stylesheet);
-        computed_style.display != DisplayType::None
-    }
-
     /// Convert ComputedStyle to Taffy Style with complete CSS property mapping
     fn convert_to_taffy_style(&self, computed: &ComputedStyle) -> Style {
-        let mut style = Style::default();
-
-        // Display type
-        style.display = match computed.display {
+        let display = match computed.display {
             DisplayType::Block => Display::Block,
             DisplayType::Inline => Display::Block, // Taffy treats inline as block
             DisplayType::InlineBlock => Display::Block,
@@ -484,7 +448,10 @@ impl CitadelLayoutEngine {
             DisplayType::None => Display::None,
         };
 
-        // Apply all CSS properties from computed style
+        let mut style = Style {
+            display,
+            ..Style::default()
+        };
         self.apply_layout_properties(&mut style, computed);
 
         style
@@ -840,11 +807,7 @@ impl CitadelLayoutEngine {
 
     /// Get the root Taffy node
     fn get_root_node(&self) -> ParserResult<NodeId> {
-        // Find the first node (should be root)
-        self.node_map
-            .values()
-            .next()
-            .copied()
+        self.root_node
             .ok_or_else(|| ParserError::LayoutError("No root node found".to_string()))
     }
 
@@ -854,7 +817,7 @@ impl CitadelLayoutEngine {
         _dom: &Dom,
         viewport_size: &LayoutSize,
     ) -> ParserResult<LayoutResult> {
-        let mut node_layouts = HashMap::new();
+        let mut node_layouts = HashMap::with_capacity(self.node_map.len());
         let mut max_width: f32 = 0.0;
         let mut max_height: f32 = 0.0;
 
@@ -911,10 +874,13 @@ impl CitadelLayoutEngine {
 
     /// Apply text measurement to leaf nodes
     fn apply_text_measurement(&self, mut style: Style, node: &Node) -> Style {
-        // Get text content from node
-        let text_content = node.text_content();
+        // An element with only hidden children is also a layout leaf.
+        // Measuring its descendants would put hidden text back into the flow.
+        let NodeData::Text(text_content) = &node.data else {
+            return style;
+        };
         if !text_content.trim().is_empty() {
-            let measured_size = self.measure_text(&text_content);
+            let measured_size = self.measure_text(text_content);
 
             // Apply minimum content size if not explicitly set
             if matches!(style.size.width, Dimension::Auto) {
@@ -930,20 +896,15 @@ impl CitadelLayoutEngine {
 
     /// Measure text content dimensions
     fn measure_text(&self, text: &str) -> LayoutSize {
-        let lines: Vec<&str> = text.lines().collect();
-        let line_count = lines.len().max(1);
-
+        let mut line_count = 0usize;
         let mut max_width = 0.0f32;
-
-        for line in lines {
-            let line_width = self.measure_text_width(line);
-            if line_width > max_width {
-                max_width = line_width;
-            }
+        for line in text.lines() {
+            line_count += 1;
+            max_width = max_width.max(self.measure_text_width(line));
         }
 
         let line_height = self.text_measurement.base_font_size * 1.2; // Standard line height
-        let height = line_height * line_count as f32;
+        let height = line_height * line_count.max(1) as f32;
 
         LayoutSize::new(max_width, height)
     }
@@ -958,7 +919,7 @@ impl CitadelLayoutEngine {
                 .char_widths
                 .get(&ch)
                 .copied()
-                .unwrap_or_else(|| {
+                .unwrap_or({
                     // Estimate width based on character type
                     match ch {
                         ' ' => self.text_measurement.base_font_size * 0.25,
@@ -1181,108 +1142,72 @@ impl CitadelLayoutEngine {
         Ok(())
     }
 
-    /// Count DOM nodes for security validation
-    fn count_dom_nodes(&self, dom: &Dom) -> usize {
-        let mut count = 0;
-        let root = dom.root();
-        if let Ok(root_guard) = root.read() {
-            self.count_node_recursive(&*root_guard, &mut count);
-        }
-        count
-    }
-
-    /// Recursively count DOM nodes
-    fn count_node_recursive(&self, node: &Node, count: &mut usize) {
-        *count += 1;
-        let children = node.children();
-        for child in children.iter() {
-            if let Ok(child_guard) = child.read() {
-                self.count_node_recursive(&*child_guard, count);
-            }
-        }
-    }
-
-    // ==================== PERFORMANCE OPTIMIZATION METHODS ====================
-
-    /// Generate cache key for layout result
+    /// Hash the complete layout inputs without building a flattened copy of the page.
     fn generate_cache_key(
         &self,
         dom: &Dom,
         stylesheet: &CitadelStylesheet,
-        viewport_size: &LayoutSize,
-    ) -> u64 {
+        viewport: &LayoutSize,
+    ) -> ParserResult<u64> {
         let mut hasher = DefaultHasher::new();
-
-        // Hash DOM structure (simplified)
-        self.hash_dom(dom).hash(&mut hasher);
-
-        // Hash stylesheet rules
-        self.hash_stylesheet(stylesheet).hash(&mut hasher);
-
-        // Hash viewport size
-        (viewport_size.width as u64).hash(&mut hasher);
-        (viewport_size.height as u64).hash(&mut hasher);
-
-        // Hash viewport context
-        (self.viewport_context.zoom_factor as u64).hash(&mut hasher);
-        (self.viewport_context.device_pixel_ratio as u64).hash(&mut hasher);
-
-        hasher.finish()
-    }
-
-    /// Hash DOM structure for change detection
-    fn hash_dom(&self, dom: &Dom) -> u64 {
-        let mut hasher = DefaultHasher::new();
-
-        // Simple hash based on text content and structure
-        let text_content = dom.get_text_content();
-        text_content.hash(&mut hasher);
-
-        // Hash node count as a simple structure indicator
-        let root = dom.root();
-        if let Ok(root_guard) = root.read() {
-            self.hash_node_recursive(&*root_guard, &mut hasher);
-        }
-
-        hasher.finish()
-    }
-
-    /// Recursively hash DOM node structure
-    fn hash_node_recursive(&self, node: &Node, hasher: &mut DefaultHasher) {
-        // Hash node type and basic properties
-        node.id().hash(hasher);
-
-        if let Some(tag_name) = node.tag_name() {
-            tag_name.hash(hasher);
-        }
-
-        // Hash children count
-        node.children().len().hash(hasher);
-
-        // Recursively hash children (limit depth for performance)
-        for child_handle in node.children().iter().take(50) {
-            // Limit to prevent deep recursion
-            if let Ok(child) = child_handle.read() {
-                self.hash_node_recursive(&*child, hasher);
-            }
-        }
-    }
-
-    /// Hash stylesheet for change detection
-    fn hash_stylesheet(&self, stylesheet: &CitadelStylesheet) -> u64 {
-        let mut hasher = DefaultHasher::new();
-
-        // Hash number of rules
+        let mut count = 0;
+        self.hash_node_recursive(&dom.document_node_handle, &mut hasher, &mut count)?;
         stylesheet.rules.len().hash(&mut hasher);
-
-        // Hash first few rules as a sample
-        for rule in stylesheet.rules.iter().take(20) {
+        for rule in &stylesheet.rules {
             rule.selectors.hash(&mut hasher);
             rule.specificity.hash(&mut hasher);
             rule.declarations.len().hash(&mut hasher);
+            for declaration in &rule.declarations {
+                declaration.property.hash(&mut hasher);
+                declaration.value.hash(&mut hasher);
+                declaration.important.hash(&mut hasher);
+            }
         }
+        viewport.width.to_bits().hash(&mut hasher);
+        viewport.height.to_bits().hash(&mut hasher);
+        self.viewport_context
+            .zoom_factor
+            .to_bits()
+            .hash(&mut hasher);
+        self.viewport_context
+            .device_pixel_ratio
+            .to_bits()
+            .hash(&mut hasher);
+        self.viewport_culling_enabled.hash(&mut hasher);
+        Ok(hasher.finish())
+    }
 
-        hasher.finish()
+    fn hash_node_recursive(
+        &self,
+        handle: &crate::dom::NodeHandle,
+        hasher: &mut DefaultHasher,
+        count: &mut usize,
+    ) -> ParserResult<()> {
+        *count += 1;
+        self.check_security_limits(*count)?;
+        let node = handle
+            .read()
+            .map_err(|_| ParserError::LayoutError("Cannot read layout node".into()))?;
+        node.id().hash(hasher);
+        std::mem::discriminant(&node.data).hash(hasher);
+        match &node.data {
+            NodeData::Text(text) => text.hash(hasher),
+            NodeData::Element(element) => {
+                element.local_name().hash(hasher);
+                for attr in &element.attributes {
+                    if matches!(attr.name.local.as_ref(), "class" | "id") {
+                        attr.name.local.hash(hasher);
+                        attr.value.hash(hasher);
+                    }
+                }
+            }
+            _ => {}
+        }
+        node.children.len().hash(hasher);
+        for child in &node.children {
+            self.hash_node_recursive(child, hasher, count)?;
+        }
+        Ok(())
     }
 
     /// Check cache for existing layout result
@@ -1325,24 +1250,19 @@ impl CitadelLayoutEngine {
         // Sort by timestamp (oldest first)
         entries_by_age.sort_by_key(|(_, timestamp)| *timestamp);
 
-        // Remove oldest quarter of entries
-        let remove_count = std::cmp::max(1, self.max_cache_entries / 4);
+        // Evict at least the excess when shrinking the cache.
+        let excess = self
+            .layout_cache
+            .len()
+            .saturating_sub(self.max_cache_entries);
+        let remove_count = excess.max(1).max(self.max_cache_entries / 4);
         for (key, _) in entries_by_age.into_iter().take(remove_count) {
             self.layout_cache.remove(&key);
         }
     }
 
     /// Estimate node bounds for viewport culling
-    fn estimate_node_bounds(
-        &self,
-        node: &Node,
-        stylesheet: &CitadelStylesheet,
-    ) -> Option<LayoutRect> {
-        // Simple estimation based on CSS properties
-        // This is a simplified implementation - could be enhanced
-
-        let computed_style = self.compute_node_styles(node, stylesheet);
-
+    fn estimate_node_bounds(&self, computed_style: &ComputedStyle) -> LayoutRect {
         // Check if element has explicit positioning
         let x = if let Some(left) = &computed_style.left {
             self.convert_to_pixels(left, &self.text_measurement.base_font_size)
@@ -1368,7 +1288,7 @@ impl CitadelLayoutEngine {
             50.0 // Default estimated height
         };
 
-        Some(LayoutRect::new(x, y, width, height))
+        LayoutRect::new(x, y, width, height)
     }
 
     /// Check if bounds intersect with viewport
@@ -1444,7 +1364,9 @@ impl CitadelLayoutEngine {
         self.max_cache_entries = max_entries;
 
         // Evict entries if current cache is larger
-        if self.layout_cache.len() > max_entries {
+        if max_entries == 0 {
+            self.clear_cache();
+        } else if self.layout_cache.len() > max_entries {
             self.evict_lru_cache_entries();
         }
     }
