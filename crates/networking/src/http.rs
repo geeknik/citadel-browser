@@ -28,7 +28,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::rustls::pki_types::ServerName;
-use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+use tokio_rustls::rustls::{crypto::aws_lc_rs, ClientConfig, RootCertStore};
 use tokio_rustls::TlsConnector;
 use url::Url;
 
@@ -515,12 +515,15 @@ async fn request_once(
     let raw = tokio::time::timeout(REQUEST_TIMEOUT, async {
         let mut root_store = RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let config = ClientConfig::builder()
+        let provider = Arc::new(aws_lc_rs::default_provider());
+        let config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|_| NetworkError::TlsError("TLS configuration failed".into()))?
             .with_root_certificates(root_store)
             .with_no_client_auth();
         let connector = TlsConnector::from(Arc::new(config));
         let server_name = ServerName::try_from(host.to_string())
-            .map_err(|e| NetworkError::TlsError(format!("invalid server name '{host}': {e}")))?;
+            .map_err(|_| NetworkError::TlsError("invalid server name".into()))?;
 
         let tcp = TcpStream::connect((host, port)).await?;
         let mut tls = connector.connect(server_name, tcp).await?;

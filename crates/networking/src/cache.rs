@@ -116,7 +116,7 @@ impl CacheEntry {
 }
 
 /// Privacy-preserving resource cache with LRU eviction
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct ResourceCache {
     /// Cache entries indexed by URL
     entries: Arc<RwLock<HashMap<String, CacheEntry>>>,
@@ -134,11 +134,6 @@ impl ResourceCache {
             config,
             current_size: Arc::new(RwLock::new(0)),
         }
-    }
-
-    /// Create a new resource cache with default configuration
-    pub fn default() -> Self {
-        Self::new(CacheConfig::default())
     }
 
     /// Get a cached response if available and fresh
@@ -494,8 +489,10 @@ mod tests {
 
     #[test]
     fn test_cache_expiration() {
-        let mut config = CacheConfig::default();
-        config.default_ttl = Duration::from_millis(10); // Very short TTL
+        let config = CacheConfig {
+            default_ttl: Duration::from_millis(10),
+            ..CacheConfig::default()
+        };
 
         let cache = ResourceCache::new(config);
         let url = Url::parse("https://example.com/test").expect("Test URL should be valid");
@@ -516,8 +513,10 @@ mod tests {
 
     #[test]
     fn test_cache_size_limit() {
-        let mut config = CacheConfig::default();
-        config.max_size_bytes = 100; // Very small cache
+        let config = CacheConfig {
+            max_size_bytes: 100,
+            ..CacheConfig::default()
+        };
 
         let cache = ResourceCache::new(config);
 
@@ -533,8 +532,10 @@ mod tests {
 
     #[test]
     fn test_lru_eviction() {
-        let mut config = CacheConfig::default();
-        config.max_entries = 2; // Only allow 2 entries
+        let config = CacheConfig {
+            max_entries: 2,
+            ..CacheConfig::default()
+        };
 
         let cache = ResourceCache::new(config);
 
