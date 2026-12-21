@@ -232,7 +232,8 @@ fn test_request_body_limits() {
 
     // Test reasonable body sizes
     let small_body = b"small content";
-    request = request.with_body(small_body.to_vec());
+    request = request.with_body(small_body);
+    assert_eq!(request.body(), Some(small_body.as_slice()));
 
     // Test large body (should be limited or rejected)
     let large_body = vec![0u8; 10_000_000]; // 10MB
