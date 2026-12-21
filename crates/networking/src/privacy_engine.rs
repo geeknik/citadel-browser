@@ -226,8 +226,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_privacy_engine_with_config() {
-        let mut config = NetworkConfig::default();
-        config.privacy_level = PrivacyLevel::Maximum;
+        let config = NetworkConfig {
+            privacy_level: PrivacyLevel::Maximum,
+            ..NetworkConfig::default()
+        };
 
         let engine = CitadelPrivacyEngine::with_config(config).await;
         assert!(engine.is_ok());

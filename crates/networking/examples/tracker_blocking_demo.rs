@@ -13,16 +13,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("=========================================================\n");
 
     // Create a privacy engine with maximum protection
-    let mut network_config = NetworkConfig::default();
-    network_config.privacy_level = PrivacyLevel::Maximum;
-    network_config.dns_mode = DnsMode::LocalCache;
+    let network_config = NetworkConfig {
+        privacy_level: PrivacyLevel::Maximum,
+        dns_mode: DnsMode::LocalCache,
+        ..NetworkConfig::default()
+    };
 
     // Configure aggressive tracker blocking
-    let mut tracker_config = BlocklistConfig::default();
-    tracker_config.blocking_level = BlockingLevel::Aggressive;
-    tracker_config.block_fingerprinting = true;
-    tracker_config.block_cryptomining = true;
-    tracker_config.block_malware = true;
+    let tracker_config = BlocklistConfig {
+        blocking_level: BlockingLevel::Aggressive,
+        block_fingerprinting: true,
+        block_cryptomining: true,
+        block_malware: true,
+        ..BlocklistConfig::default()
+    };
 
     println!("Creating privacy engine with aggressive blocking...");
     let privacy_engine = CitadelPrivacyEngine::with_config(network_config).await?;
@@ -185,7 +189,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 i + 1,
                 block.url,
                 block.reason,
-                block.category.to_string()
+                block.category
             );
         }
     }

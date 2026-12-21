@@ -17,11 +17,6 @@ version = "0.3.0-alpha.1"
 authors = ["geeknik <b@deepforkcyber.com>"]
 repository = "https://github.com/geeknik/citadel-browser"
 license = "MIT"
-description = "A secure-by-design, privacy-first browser built from scratch in Rust. Citadel Browser puts user agency first with zero-knowledge architecture, anti-fingerprinting, and a security-focused rendering engine."
-homepage = "https://deepforkcyber.com"
-readme = "README.md"
-keywords = ["privacy", "security", "browser", "macos", "anti-fingerprinting"]
-categories = ["gui", "web-programming", "privacy", "security-tools"]
 
 [workspace.dependencies]
 # Core dependencies
@@ -34,20 +29,14 @@ rand                = "0.8.5"
 serde               = { version = "1.0.197", features = ["derive"] }
 serde_json          = "1.0.114"
 url                 = "2.5.4"
-idna                = "1.0.3"  # Security fix for CVE affecting < 1.0.0
 regex               = "1.10.2"
-uuid                = { version = "1.7.0", features = ["v4", "serde"] }
-sha2                = "0.10.8"
-base64              = "0.21.7"
-
-# UI dependencies
-iced                = { version = "0.12", features = ["canvas", "image", "svg", "tokio"] }
 
 [profile.dev]
 opt-level = 1
 
 [profile.release]
-lto = true
+# cargo-fuzz uses release. Fat LTO drops SanitizerCoverage symbols on nightly.
+lto = false
 codegen-units = 1
 opt-level = 3
 strip = true

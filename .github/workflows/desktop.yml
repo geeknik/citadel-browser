@@ -1,0 +1,62 @@
+name: Desktop tests
+
+on:
+  push:
+    branches: [linux]
+  workflow_call:
+    inputs:
+      os:
+        type: string
+        required: true
+      rust:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  RUST_TOOLCHAIN: ${{ inputs.rust || 'stable' }}
+
+jobs:
+  desktop:
+    runs-on: ${{ inputs.os == 'macos-latest' && 'macos-latest' || 'ubuntu-latest' }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Install Rust
+      uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+    - name: Cache dependencies
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry/index/
+          ~/.cargo/registry/cache/
+          ~/.cargo/git/db/
+          target/
+        key: ${{ runner.os }}-${{ env.RUST_TOOLCHAIN }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+    # The libFuzzer binaries have no standalone main. Build them on Linux
+    # through cargo-fuzz and keep the shared library tests in this matrix.
+    - name: Build desktop workspace
+      run: cargo build --locked --workspace --exclude citadel-fuzz --all-features
+
+    - name: Run desktop tests
+      run: cargo test --locked --workspace --exclude citadel-fuzz --all-features
+
+    - name: Run fuzz library tests
+      run: cargo test --locked -p citadel-fuzz --lib
+
+    - name: Run integration tests
+      run: cargo test --locked -p citadel-networking --test integration_tests
+
+    - name: Run parser security tests
+      run: cargo test --locked -p citadel-parser --test security_tests
+
+    - name: Run networking security tests
+      run: cargo test --locked -p citadel-networking --test security_tests

@@ -129,7 +129,7 @@ async fn test_dns_cache_functionality() {
     assert_eq!(initial_stats.cache_hits, 0);
 
     // First resolution should miss cache
-    if let Ok(_) = resolver.resolve("example.com").await {
+    if resolver.resolve("example.com").await.is_ok() {
         let stats_after_first = resolver.get_stats();
         assert_eq!(
             stats_after_first.cache_entries, 1,
@@ -137,13 +137,15 @@ async fn test_dns_cache_functionality() {
         );
 
         // Second resolution should hit cache
-        if let Ok(_) = resolver.resolve("example.com").await {
-            let stats_after_second = resolver.get_stats();
-            assert_eq!(
-                stats_after_second.cache_hits, 1,
-                "Should have one cache hit after second resolution"
-            );
-        }
+        resolver
+            .resolve("example.com")
+            .await
+            .expect("Cached resolution should succeed");
+        let stats_after_second = resolver.get_stats();
+        assert_eq!(
+            stats_after_second.cache_hits, 1,
+            "Should have one cache hit after second resolution"
+        );
     }
 }
 
