@@ -527,8 +527,9 @@ impl CitadelCssParser {
                 let value_part = decl_str[colon_pos + 1..].trim();
 
                 // Check for !important
-                let (value, important) = if value_part.ends_with("!important") {
-                    (value_part[..value_part.len() - 10].trim().to_string(), true)
+                let (value, important) = if let Some(value) = value_part.strip_suffix("!important")
+                {
+                    (value.trim().to_string(), true)
                 } else {
                     (value_part.to_string(), false)
                 };
@@ -789,28 +790,21 @@ impl CitadelStylesheet {
             return true;
         }
 
-        // ID selector
         if let Some(element_id) = id {
-            if selector.starts_with('#') && selector[1..] == *element_id {
+            if selector.strip_prefix('#') == Some(element_id) {
                 return true;
             }
         }
 
-        // Class selector
-        if selector.starts_with('.') {
-            let class_name = &selector[1..];
-            if classes.contains(&class_name.to_string()) {
-                return true;
-            }
+        if let Some(class_name) = selector.strip_prefix('.') {
+            return classes.iter().any(|class| class == class_name);
         }
 
-        // Compound selectors (simplified)
-        if selector.contains('.') && !selector.starts_with('.') {
-            let parts: Vec<&str> = selector.split('.').collect();
-            if parts.len() == 2 && parts[0] == tag {
-                let class_name = parts[1];
-                return classes.contains(&class_name.to_string());
-            }
+        // Only a single class is supported for compound selectors.
+        if let Some((element, class_name)) = selector.split_once('.') {
+            return element == tag
+                && !class_name.contains('.')
+                && classes.iter().any(|class| class == class_name);
         }
 
         false
@@ -1164,68 +1158,46 @@ impl CitadelStylesheet {
         None
     }
 
-    /// Parse a CSS length value into LengthValue enum
+    fn finite_number(value: &str) -> Option<f32> {
+        value.parse::<f32>().ok().filter(|n| n.is_finite())
+    }
+
     fn parse_length_value(&self, value: &str) -> Option<LengthValue> {
         let value = value.trim();
-
-        // Handle special keywords
-        match value {
-            "auto" => return Some(LengthValue::Auto),
-            "0" => return Some(LengthValue::Zero),
-            _ => {}
+        if value == "auto" {
+            return Some(LengthValue::Auto);
         }
 
-        // Parse numeric values with units
-        if value.ends_with("px") {
-            if let Ok(px) = value[..value.len() - 2].parse::<f32>() {
-                return Some(LengthValue::Px(px));
-            }
-        } else if value.ends_with("em") {
-            if let Ok(em) = value[..value.len() - 2].parse::<f32>() {
-                return Some(LengthValue::Em(em));
-            }
-        } else if value.ends_with("rem") {
-            if let Ok(rem) = value[..value.len() - 3].parse::<f32>() {
-                return Some(LengthValue::Rem(rem));
-            }
-        } else if value.ends_with("%") {
-            if let Ok(pct) = value[..value.len() - 1].parse::<f32>() {
-                return Some(LengthValue::Percent(pct));
-            }
-        } else if value.ends_with("vh") {
-            if let Ok(vh) = value[..value.len() - 2].parse::<f32>() {
-                return Some(LengthValue::Vh(vh));
-            }
-        } else if value.ends_with("vw") {
-            if let Ok(vw) = value[..value.len() - 2].parse::<f32>() {
-                return Some(LengthValue::Vw(vw));
-            }
-        } else if value.ends_with("vmin") {
-            if let Ok(vmin) = value[..value.len() - 4].parse::<f32>() {
-                return Some(LengthValue::Vmin(vmin));
-            }
-        } else if value.ends_with("vmax") {
-            if let Ok(vmax) = value[..value.len() - 4].parse::<f32>() {
-                return Some(LengthValue::Vmax(vmax));
-            }
-        } else if value.ends_with("ch") {
-            if let Ok(ch) = value[..value.len() - 2].parse::<f32>() {
-                return Some(LengthValue::Ch(ch));
-            }
-        } else if value.ends_with("ex") {
-            if let Ok(ex) = value[..value.len() - 2].parse::<f32>() {
-                return Some(LengthValue::Ex(ex));
-            }
-        } else if let Ok(px) = value.parse::<f32>() {
-            // Assume unitless values are pixels (except 0)
-            if px == 0.0 {
-                return Some(LengthValue::Zero);
+        // Match rem before em because the two units share a suffix.
+        if let Some(n) = value.strip_suffix("px") {
+            Self::finite_number(n).map(LengthValue::Px)
+        } else if let Some(n) = value.strip_suffix("rem") {
+            Self::finite_number(n).map(LengthValue::Rem)
+        } else if let Some(n) = value.strip_suffix("em") {
+            Self::finite_number(n).map(LengthValue::Em)
+        } else if let Some(n) = value.strip_suffix('%') {
+            Self::finite_number(n).map(LengthValue::Percent)
+        } else if let Some(n) = value.strip_suffix("vh") {
+            Self::finite_number(n).map(LengthValue::Vh)
+        } else if let Some(n) = value.strip_suffix("vw") {
+            Self::finite_number(n).map(LengthValue::Vw)
+        } else if let Some(n) = value.strip_suffix("vmin") {
+            Self::finite_number(n).map(LengthValue::Vmin)
+        } else if let Some(n) = value.strip_suffix("vmax") {
+            Self::finite_number(n).map(LengthValue::Vmax)
+        } else if let Some(n) = value.strip_suffix("ch") {
+            Self::finite_number(n).map(LengthValue::Ch)
+        } else if let Some(n) = value.strip_suffix("ex") {
+            Self::finite_number(n).map(LengthValue::Ex)
+        } else {
+            // Preserve the existing pixel fallback for nonzero unitless lengths.
+            let px = Self::finite_number(value)?;
+            Some(if px == 0.0 {
+                LengthValue::Zero
             } else {
-                return Some(LengthValue::Px(px));
-            }
+                LengthValue::Px(px)
+            })
         }
-
-        None
     }
 
     /// Parse a CSS display value
@@ -1314,7 +1286,7 @@ impl CitadelStylesheet {
 
     /// Parse CSS flex shorthand property
     fn parse_flex_shorthand(&self, computed: &mut ComputedStyle, value: &str) {
-        let parts: Vec<&str> = value.trim().split_whitespace().collect();
+        let parts: Vec<&str> = value.split_whitespace().collect();
 
         match parts.len() {
             1 => {
@@ -1476,30 +1448,13 @@ impl CitadelStylesheet {
 
     /// Parse transform-origin property
     fn parse_transform_origin(&self, value: &str) -> Option<(LengthValue, LengthValue)> {
-        let parts: Vec<&str> = value.trim().split_whitespace().collect();
-
-        match parts.len() {
-            1 => {
-                // Single value applies to both X and Y
-                if let Some(length) = self.parse_length_value(parts[0]) {
-                    Some((length.clone(), length))
-                } else {
-                    None
-                }
-            }
-            2 => {
-                // X and Y values
-                if let (Some(x), Some(y)) = (
-                    self.parse_length_value(parts[0]),
-                    self.parse_length_value(parts[1]),
-                ) {
-                    Some((x, y))
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
+        let mut parts = value.split_whitespace();
+        let x = self.parse_length_value(parts.next()?)?;
+        let y = match parts.next() {
+            Some(part) => self.parse_length_value(part)?,
+            None => x.clone(),
+        };
+        parts.next().is_none().then_some((x, y))
     }
 
     /// Parse transition properties
@@ -1508,7 +1463,7 @@ impl CitadelStylesheet {
 
         // Split by commas for multiple transitions
         for transition_str in value.split(',') {
-            let parts: Vec<&str> = transition_str.trim().split_whitespace().collect();
+            let parts: Vec<&str> = transition_str.split_whitespace().collect();
 
             if !parts.is_empty() {
                 let property = parts[0].to_string();
@@ -1542,18 +1497,10 @@ impl CitadelStylesheet {
 
     /// Parse time values (seconds or milliseconds)
     fn parse_time_value(&self, value: &str) -> Option<f32> {
-        if value.ends_with("s") {
-            if value.ends_with("ms") {
-                // Milliseconds
-                let ms_str = &value[..value.len() - 2];
-                ms_str.parse::<f32>().ok().map(|ms| ms / 1000.0)
-            } else {
-                // Seconds
-                let num_str = &value[..value.len() - 1];
-                num_str.parse::<f32>().ok()
-            }
+        if let Some(ms) = value.strip_suffix("ms") {
+            Self::finite_number(ms).map(|n| n / 1000.0)
         } else {
-            value.parse::<f32>().ok()
+            Self::finite_number(value.strip_suffix('s').unwrap_or(value))
         }
     }
 }
@@ -1777,6 +1724,48 @@ mod tests {
             stylesheet.parse_length_value("20"),
             Some(LengthValue::Px(20.0))
         ); // Unitless
+    }
+
+    #[test]
+    fn computed_styles_distinguish_rem_from_em() {
+        let parser = CitadelCssParser::new(ParserConfig::default(), Arc::new(ParserMetrics::new()));
+        let sheet = parser
+            .parse_stylesheet("p { width: 1.5rem !important; height: 2em; }")
+            .unwrap();
+        let style = sheet.compute_styles("p", &[], None);
+        assert_eq!(style.width, Some(LengthValue::Rem(1.5)));
+        assert_eq!(style.height, Some(LengthValue::Em(2.0)));
+        assert!(sheet.rules[0].declarations[0].important);
+    }
+
+    #[test]
+    fn numeric_units_reject_invalid_and_non_finite_values() {
+        let sheet = CitadelStylesheet::new(Arc::new(SecurityContext::new(10)));
+        for input in ["rem", "1pxpx", "éem", "NaNpx", "1e100rem", "inf"] {
+            assert_eq!(sheet.parse_length_value(input), None, "{input}");
+        }
+        for input in ["ms", "1mss", "NaNs", "1e100ms", "inf"] {
+            assert_eq!(sheet.parse_time_value(input), None, "{input}");
+        }
+        assert_eq!(sheet.parse_time_value("250ms"), Some(0.25));
+        assert_eq!(sheet.parse_time_value("-0.5s"), Some(-0.5));
+        assert_eq!(sheet.parse_time_value("0"), Some(0.0));
+    }
+
+    #[test]
+    fn transform_origin_accepts_one_or_two_lengths() {
+        let sheet = CitadelStylesheet::new(Arc::new(SecurityContext::new(10)));
+        assert_eq!(
+            sheet.parse_transform_origin(" 25% "),
+            Some((LengthValue::Percent(25.0), LengthValue::Percent(25.0)))
+        );
+        assert_eq!(
+            sheet.parse_transform_origin("2rem   -3px"),
+            Some((LengthValue::Rem(2.0), LengthValue::Px(-3.0)))
+        );
+        for input in ["", "1px invalid", "1px 2px 3px"] {
+            assert_eq!(sheet.parse_transform_origin(input), None, "{input}");
+        }
     }
 
     #[test]
