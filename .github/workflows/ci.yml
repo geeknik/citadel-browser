@@ -46,7 +46,7 @@ jobs:
         components: rustfmt, clippy
         
     - name: Cache dependencies
-      uses: actions/cache@v3
+      uses: actions/cache@v4
       with:
         path: |
           ~/.cargo/bin/
@@ -84,7 +84,7 @@ jobs:
         toolchain: ${{ matrix.rust }}
         
     - name: Cache dependencies
-      uses: actions/cache@v3
+      uses: actions/cache@v4
       with:
         path: |
           ~/.cargo/bin/
@@ -94,20 +94,24 @@ jobs:
           target/
         key: ${{ runner.os }}-${{ matrix.rust }}-cargo-${{ hashFiles('**/Cargo.lock') }}
         
-    - name: Build
-      run: cargo build --verbose --all-features
+    # The libFuzzer binaries have no standalone main. Build them on Linux
+    # through cargo-fuzz and keep the shared library tests in this matrix.
+    - name: Build desktop workspace
+      run: cargo build --locked --workspace --exclude citadel-fuzz --all-features
       
     - name: Run unit tests
-      run: cargo test --verbose --all-features
+      run: |
+        cargo test --locked --workspace --exclude citadel-fuzz --all-features
+        cargo test --locked -p citadel-fuzz --lib
       
     - name: Run integration tests
-      run: cargo test --verbose --test integration_tests
+      run: cargo test --locked -p citadel-networking --test integration_tests
       
     - name: Run parser security tests
-      run: cargo test --verbose -p citadel_parser --test security_tests
+      run: cargo test --locked -p citadel-parser --test security_tests
       
     - name: Run networking security tests
-      run: cargo test --verbose -p citadel_networking --test security_tests
+      run: cargo test --locked -p citadel-networking --test security_tests
 
   # Memory Safety and Performance Tests
   memory-safety:
@@ -122,7 +126,7 @@ jobs:
         components: miri
         
     - name: Cache dependencies
-      uses: actions/cache@v3
+      uses: actions/cache@v4
       with:
         path: |
           ~/.cargo/bin/
@@ -138,61 +142,20 @@ jobs:
     - name: Run Miri (Rust interpreter for detecting UB)
       run: |
         cargo +nightly miri test --target x86_64-unknown-linux-gnu \
-          -p citadel_parser \
-          -p citadel_networking \
-          -p citadel_security \
-          -p citadel_tabs
+          -p citadel-parser \
+          -p citadel-networking \
+          -p citadel-security \
+          -p citadel-tabs
       continue-on-error: true # Miri can be strict, allow to continue
       
     - name: Memory leak detection with Valgrind
       run: |
-        cargo build --release
+        cargo build --locked --release -p citadel-browser
         timeout 300 valgrind --leak-check=full --error-exitcode=1 \
           ./target/release/citadel-browser --help || true
 
-  # Fuzz Testing
   fuzz-testing:
-    name: Fuzz Testing
-    runs-on: ubuntu-latest
-    steps:
-    - uses: actions/checkout@v4
-    
-    - name: Install Rust nightly
-      uses: dtolnay/rust-toolchain@nightly
-      
-    - name: Install cargo-fuzz
-      run: cargo install cargo-fuzz
-      
-    - name: Cache dependencies
-      uses: actions/cache@v3
-      with:
-        path: |
-          ~/.cargo/bin/
-          ~/.cargo/registry/index/
-          ~/.cargo/registry/cache/
-          ~/.cargo/git/db/
-          target/
-        key: ${{ runner.os }}-fuzz-cargo-${{ hashFiles('**/Cargo.lock') }}
-        
-    - name: Run HTML parser fuzzer
-      run: |
-        cd fuzz
-        timeout 300 cargo fuzz run html_parser -- -max_total_time=240 || true
-        
-    - name: Run networking fuzzer (if exists)
-      run: |
-        cd fuzz
-        if [ -f fuzz_targets/networking.rs ]; then
-          timeout 300 cargo fuzz run networking -- -max_total_time=240 || true
-        fi
-        
-    - name: Check fuzz results
-      run: |
-        if [ -d fuzz/artifacts ]; then
-          echo "Fuzz artifacts found:"
-          ls -la fuzz/artifacts/
-          exit 1
-        fi
+    uses: ./.github/workflows/fuzzing.yml
 
   # Code Coverage
   coverage:
@@ -210,7 +173,7 @@ jobs:
       run: cargo install cargo-llvm-cov
       
     - name: Cache dependencies
-      uses: actions/cache@v3
+      uses: actions/cache@v4
       with:
         path: |
           ~/.cargo/bin/
@@ -225,9 +188,9 @@ jobs:
         cargo llvm-cov --all-features --workspace --lcov --output-path lcov.info
         
     - name: Upload coverage to Codecov
-      uses: codecov/codecov-action@v3
+      uses: codecov/codecov-action@v5
       with:
-        file: lcov.info
+        files: lcov.info
         flags: unittests
         name: citadel-browser-coverage
         
@@ -247,7 +210,7 @@ jobs:
       uses: dtolnay/rust-toolchain@stable
       
     - name: Cache dependencies
-      uses: actions/cache@v3
+      uses: actions/cache@v4
       with:
         path: |
           ~/.cargo/bin/
@@ -304,7 +267,7 @@ jobs:
       uses: dtolnay/rust-toolchain@stable
       
     - name: Cache dependencies
-      uses: actions/cache@v3
+      uses: actions/cache@v4
       with:
         path: |
           ~/.cargo/bin/
@@ -347,6 +310,10 @@ jobs:
         fi
         if [[ "${{ needs.dependencies.result }}" != "success" ]]; then
           echo "Dependency checks failed"
+          exit 1
+        fi
+        if [[ "${{ needs.fuzz-testing.result }}" != "success" ]]; then
+          echo "Fuzz checks failed"
           exit 1
         fi
         echo "All critical checks passed!" 

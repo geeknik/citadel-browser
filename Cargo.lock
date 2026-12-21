@@ -831,21 +831,10 @@ name = "citadel-fuzz"
 version = "0.1.0"
 dependencies = [
  "arbitrary",
- "citadel-antifingerprint",
  "citadel-networking",
  "citadel-parser",
- "citadel-security",
- "citadel-tabs",
  "libfuzzer-sys",
- "log",
- "rand 0.8.8",
- "rand_chacha 0.3.1",
- "rand_distr",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
  "tokio",
- "url",
 ]
 
 [[package]]
