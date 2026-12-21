@@ -338,34 +338,20 @@ impl ResourceManager {
         OriginType::ThirdParty
     }
 
-    /// Extract the base domain from a host
-    fn extract_domain(host: &str) -> String {
-        let parts: Vec<&str> = host.split('.').collect();
-
-        // For hosts with enough parts, take the last two (e.g., example.com from www.example.com)
-        if parts.len() >= 2 {
-            let domain = format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]);
-
-            // Handle special cases like co.uk
-            if parts.len() >= 3
-                && ((parts[parts.len() - 1] == "uk" && parts[parts.len() - 2] == "co") ||
-                (parts[parts.len() - 1] == "au" && parts[parts.len() - 2] == "com") || 
-                // Add other special TLDs as needed
-                false)
-            {
-                return format!(
-                    "{}.{}.{}",
-                    parts[parts.len() - 3],
-                    parts[parts.len() - 2],
-                    parts[parts.len() - 1]
-                );
-            }
-
-            return domain;
+    /// Resource grouping heuristic for URL hosts, not a same-origin check.
+    pub(crate) fn extract_domain(host: &str) -> &str {
+        if host.starts_with('[') || host.parse::<std::net::Ipv4Addr>().is_ok() {
+            return host;
         }
-
-        // If we can't determine, return the original
-        host.to_string()
+        let host = host.trim_end_matches('.');
+        let labels = if host.ends_with(".co.uk") || host.ends_with(".com.au") {
+            3
+        } else {
+            2
+        };
+        host.rmatch_indices('.')
+            .nth(labels - 1)
+            .map_or(host, |(index, _)| &host[index + 1..])
     }
 
     /// Check if a resource is in the cache
@@ -740,8 +726,15 @@ mod tests {
         assert!(manager.is_ok());
     }
 
-    #[tokio::test]
-    async fn test_domain_extraction() {
+    #[test]
+    fn test_domain_extraction() {
+        for host in ["localhost", "192.0.2.1", "[::1]", "example.com", "co.uk"] {
+            assert_eq!(ResourceManager::extract_domain(host), host);
+        }
+        assert_eq!(
+            ResourceManager::extract_domain("img.example.com.au."),
+            "example.com.au"
+        );
         assert_eq!(
             ResourceManager::extract_domain("www.example.com"),
             "example.com"

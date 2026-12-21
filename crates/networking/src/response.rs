@@ -210,15 +210,17 @@ impl Response {
             .unwrap_or(false)
     }
 
+    pub(crate) fn missing_hsts(&self) -> bool {
+        self.url.scheme() == "https" && self.header("strict-transport-security").is_none()
+    }
+
     /// Check for security headers and return warnings for missing ones
     pub fn security_header_warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
 
         // HTTPS-only security headers
-        if self.url.scheme() == "https" {
-            if self.header("strict-transport-security").is_none() {
-                warnings.push("Missing HSTS header".to_string());
-            }
+        if self.missing_hsts() {
+            warnings.push("Missing HSTS header".to_string());
         }
 
         // General security headers
@@ -285,6 +287,19 @@ mod tests {
             response.body_text().unwrap(),
             "<!DOCTYPE html><html><body>Test</body></html>"
         );
+    }
+
+    #[test]
+    fn hsts_warning_only_applies_to_https_without_header() {
+        let mut response = create_test_response();
+        assert!(response.missing_hsts());
+        response.url.set_scheme("http").unwrap();
+        assert!(!response.missing_hsts());
+        response.url.set_scheme("https").unwrap();
+        response
+            .headers
+            .insert("strict-transport-security".into(), "max-age=3600".into());
+        assert!(!response.missing_hsts());
     }
 
     #[test]

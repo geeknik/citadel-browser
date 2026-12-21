@@ -264,26 +264,40 @@ impl IntegrityValidator {
                 false
             }
             "'none'" => false,
-            _ if source.starts_with("data:") => url.scheme() == "data",
-            _ if source.starts_with("https:") => url.scheme() == "https",
-            _ if source.starts_with("http:") => url.scheme() == "http",
+            "data:" => url.scheme() == "data",
+            "https:" => url.scheme() == "https",
+            "http:" => url.scheme() == "http",
             _ if source.contains("://") => {
-                // Full URL match
-                url.as_str().starts_with(source)
+                let Ok(allowed) = Url::parse(source) else {
+                    return false;
+                };
+                if !matches!(allowed.scheme(), "http" | "https")
+                    || !allowed.username().is_empty()
+                    || allowed.password().is_some()
+                    || allowed.query().is_some()
+                    || allowed.fragment().is_some()
+                    || allowed.origin() != url.origin()
+                {
+                    return false;
+                }
+                // A trailing slash scopes a directory. Otherwise require the exact path.
+                let path = allowed.path();
+                url.path() == path || (path.ends_with('/') && url.path().starts_with(path))
             }
             _ => {
-                // Host/domain match
-                if let Some(host) = url.host_str() {
-                    if source.starts_with("*.") {
-                        // Wildcard subdomain match
-                        let domain = &source[2..];
-                        host.ends_with(domain)
-                    } else {
-                        // Exact host match
-                        host == source
-                    }
+                let Some(host) = url.host_str() else {
+                    return false;
+                };
+                if !matches!(url.scheme(), "http" | "https") || url.port().is_some() {
+                    return false;
+                }
+                if let Some(domain) = source.strip_prefix("*.") {
+                    !domain.is_empty()
+                        && host
+                            .strip_suffix(domain)
+                            .is_some_and(|prefix| prefix.len() > 1 && prefix.ends_with('.'))
                 } else {
-                    false
+                    host.eq_ignore_ascii_case(source)
                 }
             }
         }
@@ -306,10 +320,8 @@ impl IntegrityValidator {
             warnings.push("Missing X-Frame-Options header".to_string());
         }
 
-        if response.url().scheme() == "https" {
-            if response.header("strict-transport-security").is_none() {
-                warnings.push("Missing Strict-Transport-Security header".to_string());
-            }
+        if response.missing_hsts() {
+            warnings.push("Missing Strict-Transport-Security header".to_string());
         }
 
         // Check for potentially dangerous content types
@@ -326,7 +338,7 @@ impl IntegrityValidator {
 
         // Check for suspicious response patterns
         let body = response.body();
-        if body.len() > 0 {
+        if !body.is_empty() {
             let body_str = String::from_utf8_lossy(body);
 
             // Check for potential XSS payloads in responses
@@ -463,6 +475,31 @@ mod tests {
     }
 
     #[test]
+    fn csp_distinguishes_scheme_origin_and_path() {
+        let mut validator = IntegrityValidator::strict();
+        let allowed = |validator: &IntegrityValidator, target: &str| {
+            validator
+                .check_csp_violation(&Url::parse(target).unwrap(), "script")
+                .is_none()
+        };
+        validator.set_csp_from_header("script-src https://cdn.example.org/js/");
+        assert!(allowed(&validator, "https://cdn.example.org/js/app.js?v=1"));
+        for target in [
+            "https://other.example.org/js/app.js",
+            "https://cdn.example.org.invalid/js/app.js",
+            "https://cdn.example.org:444/js/app.js",
+            "https://cdn.example.org/json/app.js",
+            "http://cdn.example.org/js/app.js",
+        ] {
+            assert!(!allowed(&validator, target));
+        }
+        validator.set_csp_from_header("script-src https://cdn.example.org/app.js");
+        assert!(!allowed(&validator, "https://cdn.example.org/app.js.extra"));
+        validator.set_csp_from_header("script-src https:");
+        assert!(allowed(&validator, "https://other.example.org/app.js"));
+    }
+
+    #[test]
     fn test_csp_wildcard_domain() {
         let mut validator = IntegrityValidator::new();
         validator.add_csp_directive("script-src", vec!["*.example.com"]);
@@ -470,6 +507,17 @@ mod tests {
         let subdomain_url = Url::parse("https://cdn.example.com/script.js").unwrap();
         let violation = validator.check_csp_violation(&subdomain_url, "script");
 
+        for target in [
+            "https://example.com/",
+            "https://notexample.com/",
+            "https://cdn.example.com:444/",
+        ] {
+            let url = Url::parse(target).unwrap();
+            assert_eq!(
+                validator.check_csp_violation(&url, "script"),
+                Some(CSPViolation::ScriptSrc)
+            );
+        }
         assert!(violation.is_none());
     }
 }

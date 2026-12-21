@@ -12,6 +12,7 @@ use crate::error::NetworkError;
 use crate::resource::{Resource, ResourceType};
 use crate::resource_discovery::{ResourceContext, ResourceDiscovery, ResourceRef};
 use crate::resource_loader::{LoadOptions, LoadProgress, LoadResult};
+use crate::resource_manager::ResourceManager;
 use crate::response::Response;
 use crate::NetworkConfig;
 
@@ -69,6 +70,12 @@ pub struct BandwidthTracker {
     last_update: Instant,
 }
 
+impl Default for BandwidthTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl BandwidthTracker {
     pub fn new() -> Self {
         Self {
@@ -81,17 +88,20 @@ impl BandwidthTracker {
 
     /// Record a download speed sample
     pub fn record_speed(&mut self, bytes: usize, duration: Duration) {
-        if duration.as_millis() > 0 {
-            let speed = (bytes as u64 * 1000) / duration.as_millis() as u64;
-
-            self.recent_speeds.push_back(speed);
+        if let Some(speed) = (bytes as u128 * 1000).checked_div(duration.as_millis()) {
+            self.recent_speeds
+                .push_back(u64::try_from(speed).unwrap_or(u64::MAX));
             if self.recent_speeds.len() > self.max_samples {
                 self.recent_speeds.pop_front();
             }
 
             // Calculate moving average
-            let sum: u64 = self.recent_speeds.iter().sum();
-            self.estimated_bandwidth = sum / self.recent_speeds.len() as u64;
+            let sum: u128 = self
+                .recent_speeds
+                .iter()
+                .map(|&speed| u128::from(speed))
+                .sum();
+            self.estimated_bandwidth = (sum / self.recent_speeds.len() as u128) as u64;
             self.last_update = Instant::now();
         }
     }
@@ -146,17 +156,18 @@ impl AdvancedProgress {
         self.bandwidth = tracker.estimated_bandwidth();
         self.network_condition = tracker.network_condition();
 
-        // Calculate ETA based on remaining bytes and bandwidth
-        if self.bandwidth > 0 {
-            let remaining_resources =
-                self.basic.total - (self.basic.loaded + self.basic.failed + self.basic.cached);
-            if remaining_resources > 0 {
-                // Rough estimate: assume 50KB average per resource
-                let estimated_bytes = remaining_resources * 50_000;
-                let eta_seconds = estimated_bytes as u64 / self.bandwidth;
-                self.estimated_completion = Some(Duration::from_secs(eta_seconds));
-            }
-        }
+        // Estimate 50 KB per outstanding resource. Clear any stale ETA.
+        let remaining = self
+            .basic
+            .total
+            .saturating_sub(self.basic.loaded)
+            .saturating_sub(self.basic.failed)
+            .saturating_sub(self.basic.cached);
+        self.estimated_completion = (remaining as u64)
+            .checked_mul(50_000)
+            .filter(|&bytes| bytes > 0)
+            .and_then(|bytes| bytes.checked_div(self.bandwidth))
+            .map(Duration::from_secs);
     }
 }
 
@@ -255,10 +266,7 @@ impl AdvancedResourceLoader {
 
         for resource in resources {
             let priority = self.calculate_priority(&resource, base_url);
-            prioritized
-                .entry(priority)
-                .or_insert_with(Vec::new)
-                .push(resource);
+            prioritized.entry(priority).or_default().push(resource);
         }
 
         // Sort within each priority level
@@ -281,10 +289,7 @@ impl AdvancedResourceLoader {
     fn update_priority_queue(&self, prioritized: HashMap<Priority, Vec<ResourceRef>>) {
         if let Ok(mut queue) = self.priority_queue.lock() {
             for (priority, resources) in prioritized {
-                queue
-                    .entry(priority)
-                    .or_insert_with(Vec::new)
-                    .extend(resources);
+                queue.entry(priority).or_default().extend(resources);
             }
         }
     }
@@ -386,21 +391,11 @@ impl AdvancedResourceLoader {
         if let (Some(base_host), Some(resource_host)) =
             (base_url.host_str(), resource.url.host_str())
         {
-            let base_domain = self.extract_domain(base_host);
-            let resource_domain = self.extract_domain(resource_host);
+            let base_domain = ResourceManager::extract_domain(base_host);
+            let resource_domain = ResourceManager::extract_domain(resource_host);
             base_domain != resource_domain
         } else {
             true // Assume third-party if we can't determine
-        }
-    }
-
-    /// Extract base domain from host
-    fn extract_domain(&self, host: &str) -> String {
-        let parts: Vec<&str> = host.split('.').collect();
-        if parts.len() >= 2 {
-            format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1])
-        } else {
-            host.to_string()
         }
     }
 
@@ -774,6 +769,25 @@ mod tests {
 
         assert!(tracker.estimated_bandwidth() > 0);
         assert_eq!(tracker.network_condition(), NetworkCondition::Slow);
+    }
+
+    #[test]
+    fn eta_resets_after_completion_or_lost_estimate() {
+        let mut tracker = BandwidthTracker::default();
+        tracker.record_speed(10_000, Duration::from_secs(1));
+        let mut progress = AdvancedProgress::new(2);
+        progress.basic.cached = 1;
+        progress.update_bandwidth(&tracker);
+        assert_eq!(progress.estimated_completion, Some(Duration::from_secs(5)));
+        progress.update_bandwidth(&BandwidthTracker::default());
+        assert_eq!(progress.estimated_completion, None);
+        progress.update_bandwidth(&tracker);
+        progress.basic.loaded = 1;
+        progress.update_bandwidth(&tracker);
+        assert_eq!(progress.estimated_completion, None);
+        progress.basic.failed = usize::MAX;
+        progress.update_bandwidth(&tracker);
+        assert_eq!(progress.estimated_completion, None);
     }
 
     #[test]

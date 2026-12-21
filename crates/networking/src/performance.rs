@@ -340,6 +340,7 @@ impl RequestBatcher {
 }
 
 /// Network performance monitor
+#[derive(Default)]
 pub struct NetworkPerformanceMonitor {
     /// Request timing measurements
     request_times: HashMap<String, Vec<Duration>>,
@@ -369,30 +370,16 @@ pub struct ConnectionPoolStats {
 impl NetworkPerformanceMonitor {
     /// Create a new performance monitor
     pub fn new() -> Self {
-        Self {
-            request_times: HashMap::new(),
-            dns_times: HashMap::new(),
-            connection_times: HashMap::new(),
-            total_bytes_transferred: 0,
-            active_connections: 0,
-            connection_pool_stats: ConnectionPoolStats::default(),
-        }
+        Self::default()
     }
 
-    /// Record request timing
+    /// Record the most recent 100 timings per host.
     pub fn record_request_time(&mut self, host: String, duration: Duration) {
-        let host_key = host.clone();
-        self.request_times
-            .entry(host)
-            .or_insert_with(Vec::new)
-            .push(duration);
-
-        // Keep only last 100 measurements
-        if let Some(times) = self.request_times.get_mut(&host_key) {
-            if times.len() > 100 {
-                times.remove(0);
-            }
+        let times = self.request_times.entry(host).or_default();
+        if times.len() == 100 {
+            times.remove(0);
         }
+        times.push(duration);
     }
 
     /// Record DNS resolution time
@@ -634,6 +621,19 @@ mod tests {
         let batch = batcher.get_next_batch();
         assert_eq!(batch.len(), 3);
         assert_eq!(batcher.pending_count(), 0);
+    }
+
+    #[test]
+    fn timing_window_drops_the_oldest_sample() {
+        let mut monitor = NetworkPerformanceMonitor::default();
+        monitor.record_request_time("example.com".into(), Duration::from_secs(1));
+        for _ in 0..100 {
+            monitor.record_request_time("example.com".into(), Duration::from_millis(1));
+        }
+        assert_eq!(
+            monitor.get_average_request_time("example.com"),
+            Some(Duration::from_millis(1))
+        );
     }
 
     #[test]
