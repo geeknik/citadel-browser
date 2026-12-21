@@ -11,7 +11,6 @@ citadel-zkvm = { path = "../zkvm" }
 # Parsing + security run INSIDE the ZKVM isolation boundary so untrusted bytes
 # are parsed and laid out without the host ever touching them.
 citadel-parser = { path = "../parser" }
-citadel-security = { path = "../security" }
 
 # Async runtime
 tokio = { version = "1.28", features = ["full"] }
@@ -19,7 +18,6 @@ futures = "0.3"
 
 # Error handling
 thiserror = "1.0"
-anyhow = "1.0"
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
@@ -34,8 +32,3 @@ chrono = { version = "0.4", features = ["serde"] }
 # UI and state management
 # Keep Fira Sans and tiny-skia. Iced 0.12 wgpu pulls glyphon with vulnerable lru 0.12.
 iced = { version = "0.12", default-features = false, features = ["fira-sans", "tokio", "debug"] }
-
-[dev-dependencies]
-tokio-test = "0.4"
-test-log = "0.2"
-pretty_assertions = "1.3" 
