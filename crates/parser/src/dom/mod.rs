@@ -138,117 +138,11 @@ impl Dom {
 
     /// Get the text content of the entire document
     pub fn get_text_content(&self) -> String {
-        tracing::info!("🔍 DOM::get_text_content() called");
-
         let raw_content = self.extract_text_recursive(&self.document_node_handle);
-
-        // Debug logging
-        if raw_content.is_empty() {
-            tracing::warn!(
-                "🔍 DOM text extraction: Raw content is empty - investigating DOM structure"
-            );
-
-            // Debug: Examine the document structure when text extraction fails
-            if let Ok(root_node) = self.document_node_handle.read() {
-                tracing::info!(
-                    "  🌳 Document root has {} children",
-                    root_node.children.len()
-                );
-
-                for (i, child) in root_node.children.iter().enumerate() {
-                    if let Ok(child_node) = child.read() {
-                        match &child_node.data {
-                            crate::dom::node::NodeData::Element(element) => {
-                                tracing::info!(
-                                    "    Child {}: <{}> with {} children",
-                                    i,
-                                    element.local_name(),
-                                    child_node.children.len()
-                                );
-
-                                if element.local_name() == "html" {
-                                    tracing::info!(
-                                        "      🎯 Found HTML! Examining its structure..."
-                                    );
-                                    for (j, html_child) in child_node.children.iter().enumerate() {
-                                        if let Ok(html_child_node) = html_child.read() {
-                                            match &html_child_node.data {
-                                                crate::dom::node::NodeData::Element(he) => {
-                                                    tracing::info!("        HTML child {}: <{}> with {} children", j, he.local_name(), html_child_node.children.len());
-                                                }
-                                                crate::dom::node::NodeData::Text(t) => {
-                                                    tracing::info!("        HTML child {}: TEXT '{}' ({} chars)", j, t.trim(), t.len());
-                                                }
-                                                _ => {
-                                                    tracing::info!(
-                                                        "        HTML child {}: Other",
-                                                        j
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            crate::dom::node::NodeData::Text(text) => {
-                                tracing::info!(
-                                    "    Child {}: TEXT '{}' ({} chars)",
-                                    i,
-                                    text.trim(),
-                                    text.len()
-                                );
-                            }
-                            _ => {
-                                tracing::info!("    Child {}: Other node type", i);
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            // Char-safe truncation: byte slicing (`&s[..100]`) panics when the
-            // boundary lands inside a multi-byte char (e.g. an emoji).
-            let preview = if raw_content.chars().count() > 100 {
-                format!("{}...", raw_content.chars().take(100).collect::<String>())
-            } else {
-                raw_content.clone()
-            };
-            tracing::info!(
-                "DOM text extraction: Raw content {} chars: '{}'",
-                raw_content.len(),
-                preview
-            );
-        }
-
-        // Clean up the extracted content
-        // Replace multiple spaces with single spaces
-        let cleaned = raw_content
+        raw_content
             .split_whitespace()
             .collect::<Vec<&str>>()
-            .join(" ");
-
-        // Replace multiple newlines with double newlines for paragraph spacing
-        let final_content = cleaned
-            .lines()
-            .map(|line| line.trim())
-            .filter(|line| !line.is_empty())
-            .collect::<Vec<&str>>()
-            .join("\n\n");
-
-        tracing::info!(
-            "🔍 DOM text extraction: Final content {} chars",
-            final_content.len()
-        );
-        if final_content.len() > 0 {
-            let preview = if final_content.chars().count() > 200 {
-                format!("{}...", final_content.chars().take(200).collect::<String>())
-            } else {
-                final_content.clone()
-            };
-            tracing::info!("📚 Final content preview: '{}'", preview);
-        }
-
-        final_content
+            .join(" ")
     }
 
     /// Recursively extract title from DOM tree
@@ -287,11 +181,6 @@ impl Dom {
                     // Add the text content, trimming excessive whitespace
                     let trimmed_text = text.trim();
                     if !trimmed_text.is_empty() {
-                        tracing::debug!(
-                            "📄 Found text node: '{}' ({} chars)",
-                            trimmed_text,
-                            trimmed_text.len()
-                        );
                         text_content.push_str(trimmed_text);
                         text_content.push(' '); // Add space after text nodes
                     }
@@ -300,12 +189,6 @@ impl Dom {
                     // Skip script and style elements
                     let tag_name = element.local_name();
                     if tag_name != "script" && tag_name != "style" {
-                        tracing::debug!(
-                            "🏷️ Processing element <{}> with {} children",
-                            tag_name,
-                            node.children.len()
-                        );
-
                         // Check if this is a block element that should have spacing
                         let is_block_element = matches!(
                             tag_name,
@@ -335,22 +218,9 @@ impl Dom {
                                 | "tr"
                         );
 
-                        let content_before = text_content.len();
-
                         // Add text content from children
                         for child in &node.children {
                             text_content.push_str(&self.extract_text_recursive(child));
-                        }
-
-                        let content_after = text_content.len();
-                        if content_after > content_before {
-                            tracing::debug!(
-                                "  ✅ Element <{}> contributed {} chars",
-                                tag_name,
-                                content_after - content_before
-                            );
-                        } else {
-                            tracing::debug!("  ⚠️ Element <{}> contributed no text", tag_name);
                         }
 
                         // Add spacing after block elements
@@ -360,15 +230,9 @@ impl Dom {
                         {
                             text_content.push('\n');
                         }
-                    } else {
-                        tracing::debug!("🚫 Skipping {} element (blocked)", tag_name);
                     }
                 }
                 _ => {
-                    tracing::debug!(
-                        "🔄 Processing other node type with {} children",
-                        node.children.len()
-                    );
                     // For other node types, check children
                     for child in &node.children {
                         text_content.push_str(&self.extract_text_recursive(child));

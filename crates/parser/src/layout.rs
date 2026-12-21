@@ -773,13 +773,6 @@ impl CitadelLayoutEngine {
         if let Some(flex_basis) = &computed.flex_basis {
             style.flex_basis = self.convert_dimension(&Some(flex_basis.clone()));
         }
-
-        // Order property for visual reordering
-        if let Some(order) = computed.order {
-            // Note: Taffy may not support order directly in all versions
-            // This would need to be handled at a higher level
-            tracing::debug!("Flex order property: {}", order);
-        }
     }
 
     /// Apply grid-specific properties with advanced features

@@ -105,11 +105,7 @@ impl TreeSink for HtmlTreeSink {
     }
 
     fn parse_error(&mut self, _msg: Cow<'static, str>) {
-        // Handle parse errors - only log critical ones to reduce spam
-        if _msg.contains("character reference") || _msg.contains("doctype") {
-            #[cfg(debug_assertions)]
-            eprintln!("HTML parse error: {}", _msg);
-        }
+        // html5ever recovers from these errors. Its messages can include page content.
     }
 
     fn set_quirks_mode(&mut self, mode: QuirksMode) {

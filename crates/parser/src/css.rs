@@ -537,7 +537,7 @@ impl CitadelCssParser {
                 // Security validation
                 if self.is_dangerous_property_value(&property, &value) {
                     self.metrics.increment_sanitizations();
-                    tracing::warn!("Blocking dangerous CSS property: {} = {}", property, value);
+                    tracing::warn!("Blocked unsafe CSS declaration");
                     continue;
                 }
 
@@ -671,7 +671,7 @@ impl CitadelCssParser {
                 // Security validation
                 if self.is_dangerous_property_value(&property, &value) {
                     self.metrics.increment_sanitizations();
-                    tracing::warn!("Blocking dangerous CSS property: {} = {}", property, value);
+                    tracing::warn!("Blocked unsafe CSS declaration");
                     continue;
                 }
 
@@ -1185,25 +1185,7 @@ impl CitadelStylesheet {
                 computed.custom_properties.push(custom_prop);
             }
 
-            _ => {
-                // Check for vendor prefixes and log unsupported properties
-                if declaration.property.starts_with("-webkit-")
-                    || declaration.property.starts_with("-moz-")
-                    || declaration.property.starts_with("-ms-")
-                    || declaration.property.starts_with("-o-")
-                {
-                    tracing::debug!(
-                        "Vendor-prefixed CSS property ignored: {}",
-                        declaration.property
-                    );
-                } else {
-                    tracing::debug!(
-                        "Unsupported CSS property: {} = {}",
-                        declaration.property,
-                        declaration.value
-                    );
-                }
-            }
+            _ => {}
         }
     }
 
@@ -1558,10 +1540,7 @@ impl CitadelStylesheet {
                     None
                 }
             }
-            _ => {
-                tracing::debug!("Unsupported transform function: {}", name);
-                None
-            }
+            _ => None,
         }
     }
 
