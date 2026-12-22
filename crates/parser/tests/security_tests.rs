@@ -3,7 +3,7 @@
 //! These tests specifically target security vulnerabilities and edge cases
 //! that could be exploited by malicious web content.
 
-use citadel_parser::{parse_html, security::SecurityContext};
+use citadel_parser::{parse_html, security::SecurityContext, ParserError};
 use std::sync::Arc;
 
 /// Create a test security context with reasonable defaults
@@ -14,20 +14,6 @@ fn create_test_security_context() -> Arc<SecurityContext> {
 /// Create a strict security context for testing edge cases
 fn create_strict_security_context() -> Arc<SecurityContext> {
     Arc::new(SecurityContext::new(5)) // Very low nesting limit
-}
-
-/// Safe HTML parsing wrapper that handles panics gracefully
-/// This allows our security tests to continue running even when the parser has implementation issues
-fn safe_parse_html(html: &str, security_context: Arc<SecurityContext>) -> Result<bool, String> {
-    let result = std::panic::catch_unwind(|| parse_html(html, security_context));
-
-    match result {
-        Ok(parse_result) => match parse_result {
-            Ok(_dom) => Ok(true),
-            Err(e) => Err(format!("Parse error: {:?}", e)),
-        },
-        Err(_) => Err("Parser panicked".to_string()),
-    }
 }
 
 #[test]
@@ -44,35 +30,20 @@ fn test_basic_html_parsing() {
 </html>"#;
 
     let security_context = create_test_security_context();
-    let result = safe_parse_html(html, security_context);
-
-    match result {
-        Ok(success) => {
-            assert!(success, "Basic HTML parsing should succeed");
-            println!("✅ Basic HTML parsing succeeded");
-        }
-        Err(error) => {
-            println!("⚠️  Parser implementation issue: {}", error);
-            // Document the current limitation - this is valuable information for development
-        }
-    }
+    let dom = parse_html(html, security_context).unwrap();
+    assert_eq!(dom.get_title(), "Test Page");
+    assert!(dom.get_text_content().contains("Hello World"));
 }
 
 #[test]
 fn test_empty_html_document() {
-    let html = "";
-    let security_context = create_test_security_context();
-    let result = safe_parse_html(html, security_context);
-
-    match result {
-        Ok(_) => println!("✅ Empty HTML parsing handled correctly"),
-        Err(error) => println!("⚠️  Empty HTML caused parser issue: {}", error),
-    }
+    let dom = parse_html("", create_test_security_context()).unwrap();
+    assert!(dom.get_text_content().is_empty());
 }
 
 #[test]
 fn test_malformed_html_resilience() {
-    let test_cases = vec![
+    let test_cases = [
         "<html><head><title>Test</title><body><p>Unclosed paragraph<div>Nested div</html>",
         "<html><body><p>Missing head</p></body></html>",
         "<p>Just a paragraph",
@@ -83,20 +54,13 @@ fn test_malformed_html_resilience() {
 
     let security_context = create_test_security_context();
 
-    for (i, html) in test_cases.iter().enumerate() {
-        let result = parse_html(html, security_context.clone());
-        // All malformed HTML should either parse successfully or fail gracefully
-        match result {
-            Ok(_) => println!("Test case {} parsed successfully", i),
-            Err(e) => println!("Test case {} failed gracefully: {:?}", i, e),
-        }
-        // The important thing is that it doesn't panic
+    for html in test_cases {
+        parse_html(html, security_context.clone()).expect("HTML recovery should succeed");
     }
 }
 
 #[test]
-fn test_deep_nesting_protection() {
-    // Create deeply nested HTML that should trigger security limits
+fn test_nested_html_preserves_content_or_reports_a_limit() {
     let mut html = String::from("<html><body>");
     for i in 0..20 {
         html.push_str(&format!("<div id='level{}'>\n", i));
@@ -107,18 +71,14 @@ fn test_deep_nesting_protection() {
     }
     html.push_str("</body></html>");
 
-    let security_context = create_strict_security_context(); // Low limit
-    let result = parse_html(&html, security_context);
-
-    match result {
-        Ok(_dom) => {
-            // If parsing succeeds, the security context should have limited depth
-            println!("Deep nesting was handled by parser limits");
-        }
-        Err(e) => {
-            // Parser rejecting deep nesting is also acceptable
-            println!("Deep nesting properly rejected: {:?}", e);
-        }
+    match parse_html(&html, create_strict_security_context()) {
+        Ok(dom) => assert_eq!(dom.get_text_content(), "Deep content"),
+        Err(
+            ParserError::NestingTooDeep(_)
+            | ParserError::ResourceLimitExceeded(_)
+            | ParserError::SecurityViolation(_),
+        ) => {}
+        Err(e) => panic!("Unexpected nesting error: {e}"),
     }
 }
 
@@ -146,15 +106,19 @@ fn test_script_and_style_handling() {
 </html>"#;
 
     let security_context = create_test_security_context();
-    let result = safe_parse_html(html, security_context);
-
-    match result {
-        Ok(_) => println!("✅ Script/style content handled securely"),
-        Err(error) => {
-            println!("⚠️  Script/style handling caused parser issue: {}", error);
-            // This might actually be desired behavior - blocking dangerous content
-        }
-    }
+    let dom = parse_html(html, security_context).unwrap();
+    let text = dom.get_text_content();
+    assert!(text.contains("Safe Content"));
+    assert!(text.contains("Interactive content"));
+    assert!(!text.contains("alert"));
+    assert!(!text.contains("evil.css"));
+    let paragraph = dom.query_selector("p").unwrap();
+    assert!(!paragraph
+        .read()
+        .unwrap()
+        .as_element()
+        .unwrap()
+        .has_attribute("onclick"));
 }
 
 #[test]
@@ -196,19 +160,15 @@ fn test_large_document_limits() {
     let result = parse_html(&html, security_context);
 
     match result {
-        Ok(_dom) => {
-            println!("Large document parsed successfully");
-        }
-        Err(e) => {
-            println!("Large document rejected by resource limits: {:?}", e);
-            // This is acceptable - we want resource limits
-        }
+        Ok(dom) => assert_eq!(dom.get_elements_by_tag_name("p").len(), 10_000),
+        Err(ParserError::ResourceLimitExceeded(_)) => {}
+        Err(e) => panic!("Unexpected large document error: {e}"),
     }
 }
 
 #[test]
 fn test_unicode_and_encoding_edge_cases() {
-    let test_cases = vec![
+    let test_cases = [
         "<!DOCTYPE html><html><body><p>Unicode: 🦀 Rust</p></body></html>",
         "<!DOCTYPE html><html><body><p>中文测试</p></body></html>",
         "<!DOCTYPE html><html><body><p>العربية</p></body></html>",
@@ -245,13 +205,13 @@ fn test_attribute_limits() {
     let result = parse_html(&html, security_context);
 
     match result {
-        Ok(_dom) => {
-            println!("Many attributes handled successfully");
+        Ok(dom) => {
+            let div = dom.query_selector("div").unwrap();
+            assert!(div.read().unwrap().element_attributes().unwrap().is_empty());
+            assert_eq!(dom.get_text_content(), "Content");
         }
-        Err(e) => {
-            println!("Many attributes rejected by limits: {:?}", e);
-            // This is acceptable - attribute limits are good for security
-        }
+        Err(ParserError::ResourceLimitExceeded(_)) => {}
+        Err(e) => panic!("Unexpected attribute error: {e}"),
     }
 }
 
@@ -288,7 +248,7 @@ fn test_concurrent_parsing() {
 #[test]
 fn test_memory_safety_edge_cases() {
     // Test various edge cases that could cause memory issues
-    let edge_cases = vec![
+    let edge_cases = [
         "", // Empty
         "<", // Incomplete tag
         "<html", // Incomplete tag
@@ -307,35 +267,19 @@ fn test_memory_safety_edge_cases() {
 
     let security_context = create_test_security_context();
 
-    for (i, html) in edge_cases.iter().enumerate() {
-        let result = parse_html(html, security_context.clone());
-        // The important thing is that it doesn't crash or leak memory
-        match result {
-            Ok(_) => println!("Edge case {} parsed successfully", i),
-            Err(e) => println!("Edge case {} handled with error: {:?}", i, e),
-        }
+    for html in edge_cases {
+        parse_html(html, security_context.clone()).expect("HTML recovery should succeed");
     }
 }
 
 #[test]
-fn test_security_context_enforcement() {
-    let html = r#"<div><div><div><div><div><div><p>Six levels deep</p></div></div></div></div></div></div>"#;
-
-    // Test with different security context limits
-    let limits = vec![3, 5, 7, 10];
-
-    for limit in limits {
-        let security_context = Arc::new(SecurityContext::new(limit));
-        let result = parse_html(html, security_context);
-
-        match result {
-            Ok(_dom) => {
-                println!("Limit {} allowed parsing (content may be truncated)", limit);
-            }
-            Err(e) => {
-                println!("Limit {} rejected content: {:?}", limit, e);
-            }
-        }
+fn test_child_context_cannot_raise_nesting_limit() {
+    let parent = SecurityContext::new(5);
+    for limit in [3, 5, 7, 10] {
+        assert_eq!(
+            parent.can_append_child(&SecurityContext::new(limit)),
+            limit <= 5
+        );
     }
 }
 

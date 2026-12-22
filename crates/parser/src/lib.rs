@@ -27,6 +27,7 @@ pub use css::{
 };
 pub use dom::node::{Node, NodeData};
 pub use dom::Dom;
+pub type Document = Node;
 /// Re-export common types
 pub use error::ParserError;
 pub use html::parse_html;
@@ -39,22 +40,17 @@ pub use memory_limits::{
 pub use metrics::{DocumentMetrics, ParseTimer, ParserMetrics};
 
 /// Security level for the parser
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SecurityLevel {
     /// Maximum security - most restrictive
     Maximum,
     /// High security - very restrictive
     High,
     /// Balanced security - moderate restrictions
+    #[default]
     Balanced,
     /// Custom security settings
     Custom,
-}
-
-impl Default for SecurityLevel {
-    fn default() -> Self {
-        SecurityLevel::Balanced
-    }
 }
 
 /// Parse mode options to control parsing behavior
@@ -164,14 +160,14 @@ impl<R: UrlResolver> ParseContext<R> {
 }
 
 /// Simple CSS stylesheet structure for tests
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Stylesheet {
     pub rules: Vec<String>,
 }
 
 impl Stylesheet {
     pub fn new() -> Self {
-        Self { rules: Vec::new() }
+        Self::default()
     }
 }
 
@@ -246,13 +242,12 @@ mod tests {
 
     impl UrlResolver for TestUrlResolver {
         fn resolve(&self, url: &str) -> Result<url::Url, error::ParserError> {
-            url::Url::parse(url).map_err(|e| error::ParserError::InvalidUrl(e))
+            url::Url::parse(url).map_err(error::ParserError::InvalidUrl)
         }
 
         fn should_block(&self, url: &url::Url) -> bool {
-            url.host_str().map_or(false, |host| {
-                host.contains("tracker") || host.contains("ads")
-            })
+            url.host_str()
+                .is_some_and(|host| host.contains("tracker") || host.contains("ads"))
         }
     }
 
@@ -335,16 +330,13 @@ mod tests {
 </html>"#;
 
         let security_context = create_test_security_context();
-        let result = parse_html(html, security_context);
-        assert!(result.is_ok());
-
-        // Since we don't have Dom methods yet, just verify it parsed
-        let _dom = result.expect("Basic HTML parsing should succeed");
+        let dom = parse_html(html, security_context).expect("Basic HTML parsing should succeed");
+        assert_eq!(dom.get_title(), "Test Page");
+        assert!(dom.get_text_content().contains("Hello World"));
     }
 
     #[test]
-    fn test_malicious_html_deep_nesting() {
-        // Create deeply nested HTML that should be rejected
+    fn test_nested_html_content_or_limit_error() {
         let mut html = String::from("<html><body>");
         for _ in 0..20 {
             html.push_str("<div>");
@@ -358,18 +350,14 @@ mod tests {
         let security_context = create_test_security_context();
         let result = parse_html(&html, security_context);
 
-        // Should either succeed with truncation or fail with security violation
         match result {
-            Ok(_dom) => {
-                // If it succeeds, parsing was successful
-            }
-            Err(ParserError::NestingTooDeep(_)) => {
-                // This is also acceptable - the parser rejected the malicious input
-            }
-            Err(e) => {
-                // Other errors are also acceptable for deep nesting
-                println!("Deep nesting handled with error: {:?}", e);
-            }
+            Ok(dom) => assert_eq!(dom.get_text_content(), "Content"),
+            Err(
+                ParserError::NestingTooDeep(_)
+                | ParserError::SecurityViolation(_)
+                | ParserError::ResourceLimitExceeded(_),
+            ) => {}
+            Err(e) => panic!("Unexpected parsing error: {e}"),
         }
     }
 
@@ -516,25 +504,22 @@ mod tests {
     }
 
     #[test]
-    fn test_security_context_limits() {
-        // Test that security context limits are respected
-        let security_context = Arc::new(security::SecurityContext::new(5)); // Very low limit
-
-        let html =
-            r#"<div><div><div><div><div><div><p>Too deep</p></div></div></div></div></div></div>"#;
-
-        let result = parse_html(html, security_context);
-
-        match result {
-            Ok(dom) => {
-                // If parsing succeeds, verify depth limit was enforced
-                // DOM was successfully created despite depth limit
-            }
-            Err(ParserError::SecurityViolation(_)) => {
-                // This is also acceptable
-            }
-            Err(e) => panic!("Unexpected error type: {:?}", e),
-        }
+    fn test_parse_context_depth_boundary() {
+        let config = ParserConfig {
+            max_depth: 2,
+            ..ParserConfig::default()
+        };
+        let mut context = ParseContext::new(config, TestUrlResolver, None);
+        context.increment_depth().unwrap();
+        context.increment_depth().unwrap();
+        assert!(matches!(
+            context.increment_depth(),
+            Err(ParserError::NestingTooDeep(2))
+        ));
+        assert_eq!(context.current_depth, 2);
+        context.decrement_depth();
+        context.increment_depth().unwrap();
+        assert_eq!(context.current_depth, 2);
     }
 
     #[test]
@@ -561,7 +546,7 @@ body {
         assert!(result.is_ok());
 
         let stylesheet = result.expect("CSS parsing should succeed");
-        assert!(stylesheet.rules.len() > 0);
+        assert!(!stylesheet.rules.is_empty());
     }
 
     #[test]
@@ -772,6 +757,3 @@ body {
         );
     }
 }
-
-// Re-export common types
-pub type Document = Node;

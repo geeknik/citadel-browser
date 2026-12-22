@@ -156,10 +156,10 @@ mod tests {
 
     #[test]
     fn test_element_security_levels() {
-        let mut config = ParserConfig::default();
-
-        // Test Maximum security
-        config.security_level = SecurityLevel::Maximum;
+        let mut config = ParserConfig {
+            security_level: SecurityLevel::Maximum,
+            ..ParserConfig::default()
+        };
         assert!(config.is_element_allowed("div"));
         assert!(config.is_element_allowed("p"));
         assert!(!config.is_element_allowed("script"));
@@ -182,10 +182,10 @@ mod tests {
 
     #[test]
     fn test_attribute_security_levels() {
-        let mut config = ParserConfig::default();
-
-        // Test Maximum security
-        config.security_level = SecurityLevel::Maximum;
+        let mut config = ParserConfig {
+            security_level: SecurityLevel::Maximum,
+            ..ParserConfig::default()
+        };
         assert!(config.is_attribute_allowed("class"));
         assert!(config.is_attribute_allowed("id"));
         assert!(!config.is_attribute_allowed("onclick"));

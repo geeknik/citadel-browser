@@ -452,7 +452,7 @@ mod tests {
     fn test_parser_resource_tracker() {
         let limits = ParserMemoryLimits::default();
         let metrics = Arc::new(ParserMetrics::new());
-        let mut tracker = ParserResourceTracker::new(limits.clone(), metrics);
+        let mut tracker = ParserResourceTracker::new(limits, metrics);
 
         tracker.start_parsing();
 
@@ -470,11 +470,13 @@ mod tests {
 
     #[test]
     fn test_dom_node_limit() {
-        let mut limits = ParserMemoryLimits::default();
-        limits.max_dom_nodes = 2; // Very low limit for testing
+        let limits = ParserMemoryLimits {
+            max_dom_nodes: 2,
+            ..ParserMemoryLimits::default()
+        };
 
         let metrics = Arc::new(ParserMetrics::new());
-        let mut tracker = ParserResourceTracker::new(limits.clone(), metrics);
+        let mut tracker = ParserResourceTracker::new(limits, metrics);
 
         tracker.start_parsing();
 
@@ -482,24 +484,48 @@ mod tests {
         assert!(tracker.track_dom_node(100).is_ok());
 
         // Third node should fail
-        assert!(tracker.track_dom_node(100).is_err());
+        assert!(matches!(
+            tracker.track_dom_node(100),
+            Err(crate::ParserError::ResourceLimitExceeded(_))
+        ));
     }
 
     #[test]
     fn test_memory_limit() {
-        let mut limits = ParserMemoryLimits::default();
-        limits.max_parsing_memory = 1000; // Very low limit for testing
+        let limits = ParserMemoryLimits {
+            max_parsing_memory: 1000,
+            ..ParserMemoryLimits::default()
+        };
 
         let metrics = Arc::new(ParserMetrics::new());
-        let mut tracker = ParserResourceTracker::new(limits.clone(), metrics);
+        let mut tracker = ParserResourceTracker::new(limits, metrics);
 
         tracker.start_parsing();
 
         assert!(tracker.track_memory_allocation(500).is_ok());
-        assert!(tracker.track_memory_allocation(400).is_ok());
+        assert!(tracker.track_memory_allocation(500).is_ok());
+        assert!(matches!(
+            tracker.track_memory_allocation(1),
+            Err(crate::ParserError::ResourceLimitExceeded(_))
+        ));
+    }
 
-        // This should exceed the limit
-        assert!(tracker.track_memory_allocation(200).is_err());
+    #[test]
+    fn test_dom_depth_limit_resets_between_documents() {
+        let limits = ParserMemoryLimits {
+            max_dom_depth: 2,
+            ..ParserMemoryLimits::default()
+        };
+        let mut tracker = ParserResourceTracker::new(limits, Arc::new(ParserMetrics::new()));
+        tracker.start_parsing();
+        tracker.track_dom_depth(2).unwrap();
+        assert!(matches!(
+            tracker.track_dom_depth(3),
+            Err(crate::ParserError::ResourceLimitExceeded(_))
+        ));
+        tracker.start_parsing();
+        assert_eq!(tracker.get_current_usage().dom_depth, 0);
+        tracker.track_dom_depth(2).unwrap();
     }
 
     #[test]
