@@ -39,9 +39,6 @@ boa_gc = "0.21"
 tracing = "0.1"
 log = { workspace = true }
 
-# Testing
-criterion = { version = "0.5", optional = true }
-
 # Serialization
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -56,15 +53,16 @@ url = { workspace = true }
 citadel-security = { path = "../security" }
 
 [dev-dependencies]
+criterion = "0.5"
 # rendering_audit example fetches via the in-house client (no reqwest/native-tls).
 # Dev-only dependency on networking (acyclic: networking does not depend on parser).
 citadel-networking = { path = "../networking" }
 
 [features]
 default = []
-benchmarks = ["criterion"]
+# Retained for existing benchmark commands.
+benchmarks = []
 
 [[bench]]
 name = "parser_benchmarks"
 harness = false
-required-features = ["benchmarks"] 
