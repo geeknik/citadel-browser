@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+The following changes are on the `linux` branch after the [0.3.0-alpha.1 prerelease](https://github.com/geeknik/citadel-browser/releases/tag/v0.3.0-alpha.1).
+
+- Suppress HTML `hidden` and supported CSS `display: none` subtrees, including hidden link text and images. Preserve explicit hidden POST fields in document order.
+- Keep links inline with surrounding text and punctuation. Preview validated HTTPS destinations on hover instead of appending URLs to page text.
+- Support basic bold, italic and monospace runs, ordered and unordered list markers, and line breaks and indentation in `<pre>` blocks.
+
 ## 0.3.0-alpha.1
 
 This source prerelease focuses on Linux browsing. Build from the `v0.3.0-alpha.1` tag with stable Rust and Cargo. The desktop app remains experimental. Avoid sensitive browsing and real credentials.

@@ -16,7 +16,25 @@ Chromium 158 at 1024 × 774. Citadel's privacy panel left 1024 pixels of page
 width. Align the top of the page below Citadel's information bar, whose position
 varies with tab title wrapping. Compare the first 640 pixels of page height.
 
-## Regression targets in priority order
+## Local recheck on 22 December 2026
+
+Compared Citadel `e72f2fd` on Fedora 45 with Chromium 158 using both local
+fixtures. The live observations below remain the 21 December sample.
+
+- **Reading flow.** Both hidden paragraphs disappeared. The first sentence fit
+  on one line, including the period. A 240 px body width wrapped it onto two
+  lines. Bold, italic and monospace text, numbered stops and the three-line
+  route map with indented East were visible.
+- **Link interaction.** The local fragment URLs are inert under the desktop
+  HTTPS policy. In a separate copy with two distinct HTTPS targets, hovering
+  each label showed its destination and clicking each selected the corresponding
+  URL. Neither URL took up space in the sentence.
+- **Original fixture.** Bullets, emphasis and code indentation were visible.
+  The yellow background around the nested list and the blue heading border
+  were absent. List indentation, link underlines and page margins still
+  differed from Chromium.
+
+## Regression targets at baseline `6660159`
 
 1. **Hidden content.** Both hidden paragraphs appear in Reading flow. Neither
    should be painted. The ordinary attribute filter drops `hidden` on paragraphs,
@@ -35,7 +53,7 @@ varies with tab title wrapping. Compare the first 640 pixels of page height.
    shares its block style and `collapse_ws` removes preformatted whitespace.
    The original fixture also loses the yellow container and list bullets.
 
-## Live observations
+## Live observations at baseline `6660159`
 
 | Page | First 1024 × 640 pixels |
 | --- | --- |

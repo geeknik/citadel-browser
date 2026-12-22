@@ -6,7 +6,7 @@ Citadel is an experimental web browser written in Rust. We are building a browse
 
 ## ⚠️ ALPHA SOFTWARE DISCLAIMER ⚠️
 
-**Development version 0.3.0-alpha.1** · [Changelog](CHANGELOG.md) · [GitHub releases](https://github.com/geeknik/citadel-browser/releases)
+**Published prerelease [0.3.0-alpha.1](https://github.com/geeknik/citadel-browser/releases/tag/v0.3.0-alpha.1)** · [Changelog](CHANGELOG.md) · [GitHub releases](https://github.com/geeknik/citadel-browser/releases)
 
 🚨 **THIS IS ALPHA SOFTWARE - USE AT YOUR OWN RISK** 🚨
 
@@ -34,7 +34,13 @@ Citadel is an experimental web browser written in Rust. We are building a browse
 
 The `linux` branch is the active desktop development branch. The [0.3.0-alpha.1 source snapshot](https://github.com/geeknik/citadel-browser/tree/9bbe4e6) supports HTTPS navigation, links, basic forms, and a subset of CSS and images. Use the [Fedora rendering audit](docs/RENDERING_AUDIT.md) to see what the browser actually displayed.
 
-### What to expect in 0.3.0-alpha.1
+### Unreleased changes on `linux`
+
+- Citadel skips elements marked `hidden` or matched by supported `display: none` rules. Explicit hidden POST fields still participate in supported forms.
+- Links stay in the sentence. Hover over a validated HTTPS link to preview its destination.
+- The renderer supports basic bold, italic and monospace text, numbered lists, bullets and preformatted line breaks. Try the [Reading flow fixture](tests/rendering_flow.html).
+
+### What to expect in the published 0.3.0-alpha.1 build
 
 - **Reading pages.** The parser accepts up to 40 nested HTML elements, including implied wrappers. Hidden content can still appear. Links can interrupt sentences, and navigation menus can push the article off screen.
 - **Forms.** Citadel supports selected GET and POST controls. HTTPS POST stays on the same origin. Cookies are temporary and scoped to a tab and origin. Use synthetic data while testing.
@@ -104,7 +110,7 @@ cargo run --locked -p citadel-parser --example rendering_audit
 
 ## Roadmap
 
-**Next target, 0.3.0-alpha.2.** Hide inactive content, preserve inline links and improve text styling, list markers and preformatted whitespace. Repeat the graphical audit before deciding whether to tag the milestone.
+**Next target, 0.3.0-alpha.2.** The [Fedora recheck](docs/RENDERING_AUDIT.md) confirms improvements in both local fixtures. Review wrapping on live pages and remaining layout gaps before tagging a new prerelease.
 
 Later milestones focus on CSS layout, desktop usability and opt-in scripting with live DOM updates. We plan to measure compatibility with Web Platform Tests and Acid3 while keeping HTTPS validation and script isolation intact. Linux and macOS packaging, performance testing and an independent security review precede a stable desktop release. Android follows the desktop work.
 
