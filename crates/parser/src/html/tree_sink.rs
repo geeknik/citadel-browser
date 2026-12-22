@@ -21,7 +21,6 @@ lazy_static::lazy_static! {
 
 use crate::dom::metrics::DomMetrics;
 use crate::dom::{Attribute, Dom, NodeBuilder, NodeHandle};
-use crate::metrics::DocumentMetrics;
 use crate::security::SecurityContext;
 
 /// Minimal working TreeSink implementation for html5ever
@@ -36,22 +35,17 @@ pub struct HtmlTreeSink {
     /// Security context for policy enforcement
     security_context: Arc<SecurityContext>,
     pub(super) display_forms: bool,
-    /// Document parsing metrics (unused in minimal implementation)
-    _doc_metrics: Arc<DocumentMetrics>,
     /// Document quirks mode
     quirks_mode: QuirksMode,
     /// Document root handle
     document_handle: NodeHandle,
     /// Map of node handles to their element names (CRITICAL for html5ever)
     element_names: HashMap<usize, QualName>,
-    /// Next ID for handles (using pointer addresses as unique IDs)
-    #[allow(dead_code)] // Will be used when implementing unique node ID generation
-    next_id: usize,
 }
 
 impl HtmlTreeSink {
     /// Create a new TreeSink
-    pub fn new(security_context: Arc<SecurityContext>, doc_metrics: Arc<DocumentMetrics>) -> Self {
+    pub fn new(security_context: Arc<SecurityContext>) -> Self {
         let dom = Dom::new();
         let metrics = Arc::new(DomMetrics::new());
         let node_builder = Arc::new(NodeBuilder::new(metrics, security_context.clone()));
@@ -62,11 +56,9 @@ impl HtmlTreeSink {
             node_builder,
             security_context,
             display_forms: false,
-            _doc_metrics: doc_metrics,
             quirks_mode: QuirksMode::NoQuirks,
             document_handle,
             element_names: HashMap::new(),
-            next_id: 1,
         }
     }
 
@@ -344,12 +336,4 @@ impl TreeSink for HtmlTreeSink {
         // html5ever manages its own element stack internally
         // This is just a notification that an element was closed
     }
-}
-
-/// Create a TreeSink for HTML parsing
-pub fn create_html_sink(
-    security_context: Arc<SecurityContext>,
-    doc_metrics: Arc<DocumentMetrics>,
-) -> HtmlTreeSink {
-    HtmlTreeSink::new(security_context, doc_metrics)
 }

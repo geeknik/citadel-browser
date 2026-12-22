@@ -7,7 +7,6 @@ use html5ever::{parse_document, tendril::TendrilSink};
 
 use crate::dom::Dom;
 use crate::error::ParserError;
-use crate::metrics::DocumentMetrics;
 use crate::security::SecurityContext;
 use std::default::Default;
 use std::io::Cursor;
@@ -32,8 +31,7 @@ fn parse_string(
     security_context: Arc<SecurityContext>,
     display_forms: bool,
 ) -> Result<Dom, ParserError> {
-    let metrics = Arc::new(DocumentMetrics::new());
-    let mut html_sink = tree_sink::create_html_sink(security_context, metrics);
+    let mut html_sink = tree_sink::HtmlTreeSink::new(security_context);
     html_sink.display_forms = display_forms;
 
     // Use TendrilSink trait to parse HTML
@@ -49,8 +47,7 @@ pub fn parse_html_from_reader<R: std::io::Read>(
     mut input: R,
     security_context: Arc<SecurityContext>,
 ) -> Result<Dom, ParserError> {
-    let metrics = Arc::new(DocumentMetrics::new());
-    let html_sink = tree_sink::create_html_sink(security_context, metrics);
+    let html_sink = tree_sink::HtmlTreeSink::new(security_context);
 
     // Read input into a buffer first
     let mut buffer = Vec::new();
