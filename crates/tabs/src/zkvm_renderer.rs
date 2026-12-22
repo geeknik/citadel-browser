@@ -919,8 +919,21 @@ fn collapse_ws(input: &str) -> String {
     input.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn suppressed(node: &citadel_parser::Node, ctx: &StyleCtx) -> bool {
+    let Some(el) = node.as_element() else {
+        return false;
+    };
+    el.has_attribute("hidden")
+        || ctx.sheet.is_display_none(
+            el.local_name(),
+            &node.classes().unwrap_or_default(),
+            node.element_id().as_deref(),
+            el.get_attribute("style").as_deref(),
+        )
+}
+
 /// Recursively concatenate visible descendant text, pruning non-visual subtrees.
-fn collect_text(handle: &NodeHandle, out: &mut String) {
+fn collect_text(handle: &NodeHandle, out: &mut String, ctx: &StyleCtx) {
     let Ok(node) = handle.read() else {
         return;
     };
@@ -928,16 +941,16 @@ fn collect_text(handle: &NodeHandle, out: &mut String) {
         NodeData::Text(t) => out.push_str(t),
         NodeData::Element(el) => {
             let tag = el.local_name().to_ascii_lowercase();
-            if SKIP_TAGS.contains(&tag.as_str()) {
+            if SKIP_TAGS.contains(&tag.as_str()) || suppressed(&node, ctx) {
                 return;
             }
             for child in node.children() {
-                collect_text(child, out);
+                collect_text(child, out, ctx);
             }
         }
         NodeData::Document => {
             for child in node.children() {
-                collect_text(child, out);
+                collect_text(child, out, ctx);
             }
         }
         _ => {}
@@ -1071,7 +1084,7 @@ fn push_link(
     ctx: &StyleCtx,
 ) {
     let mut text = String::new();
-    collect_text(handle, &mut text);
+    collect_text(handle, &mut text, ctx);
     let text = collapse_ws(&text);
     if text.is_empty() {
         return;
@@ -1138,6 +1151,39 @@ fn collect_hidden(el: &citadel_parser::dom::Element, ctx: &StyleCtx, before: usi
         name,
         value,
     });
+}
+
+/// A visually suppressed subtree can still carry explicit POST fields.
+/// Preserve their order and validation without emitting widgets or image slots.
+fn collect_suppressed_fields(node: &citadel_parser::Node, ctx: &StyleCtx, before: usize) {
+    if !matches!(ctx.form, Some((_, _, true))) {
+        return;
+    }
+    let Some(el) = node.as_element() else {
+        return;
+    };
+    let tag = el.local_name();
+    if SKIP_TAGS.contains(&tag)
+        || tag == "form"
+        || (tag == "fieldset" && el.has_attribute("disabled"))
+    {
+        return;
+    }
+    if tag == "input"
+        && el
+            .get_attribute("type")
+            .is_some_and(|ty| ty.eq_ignore_ascii_case("hidden"))
+    {
+        collect_hidden(el, ctx, before);
+        return;
+    }
+    for child in node.children() {
+        let Ok(child) = child.read() else {
+            ctx.invalid_form.set(true);
+            return;
+        };
+        collect_suppressed_fields(&child, ctx, before);
+    }
 }
 
 fn control_for(el: &citadel_parser::dom::Element, ctx: &StyleCtx) -> Option<FormControl> {
@@ -1216,9 +1262,12 @@ fn collect_blocks(
 
     match &node.data {
         NodeData::Document => {
+            let style = default_block_style("p", inherited_bold);
+            let mut inline = String::new();
             for child in node.children() {
-                collect_blocks(child, out, blocked, inherited_bold, ctx);
+                collect_child(child, &mut inline, out, blocked, &style, ctx);
             }
+            flush_inline(&mut inline, out, &style);
         }
         NodeData::Text(t) => {
             let text = collapse_ws(t);
@@ -1285,7 +1334,7 @@ fn collect_blocks(
                     if tag == "button" {
                         label.clear();
                         for child in node.children() {
-                            collect_text(child, &mut label);
+                            collect_text(child, &mut label, ctx);
                         }
                         label = label.chars().take(256).collect();
                     }
@@ -1389,6 +1438,9 @@ fn collect_child(
             let tag = el.local_name().to_ascii_lowercase();
             if SKIP_TAGS.contains(&tag.as_str()) {
                 *blocked = blocked.saturating_add(1);
+            } else if suppressed(&node, ctx) {
+                // Check before flushing so hidden siblings cannot split a sentence.
+                collect_suppressed_fields(&node, ctx, out.len());
             } else if INLINE_TAGS.contains(&tag.as_str()) {
                 for nested in node.children() {
                     collect_child(nested, inline, out, blocked, style, ctx);

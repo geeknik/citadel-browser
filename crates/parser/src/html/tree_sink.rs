@@ -35,7 +35,7 @@ pub struct HtmlTreeSink {
     node_builder: Arc<NodeBuilder>,
     /// Security context for policy enforcement
     security_context: Arc<SecurityContext>,
-    pub(super) display_forms: bool,
+    pub(super) for_display: bool,
     // html5ever callbacks cannot return errors. Stop attaching nodes on failure.
     pub(super) error: Option<ParserError>,
     depths: HashMap<usize, usize>,
@@ -60,7 +60,7 @@ impl HtmlTreeSink {
             dom,
             node_builder,
             security_context,
-            display_forms: false,
+            for_display: false,
             error: None,
             depths: HashMap::new(),
             document_handle,
@@ -106,6 +106,33 @@ impl HtmlTreeSink {
             next = pending.pop();
         }
         true
+    }
+
+    // Layout needs these attributes even on custom elements and form controls.
+    // Keep the boolean presence of hidden and discard unrelated inline CSS.
+    fn take_layout_attributes(&self, attrs: &mut Vec<HtmlAttribute>) -> Vec<Attribute> {
+        let mut layout = Vec::new();
+        if self.for_display {
+            attrs.retain(|attr| {
+                if !attr.name.ns.is_empty() {
+                    return true;
+                }
+                let value = match attr.name.local.as_ref() {
+                    "hidden" => Some(String::new()),
+                    "class" | "id" => Some(attr.value.to_string()),
+                    "style" => crate::css::inline_display(&attr.value),
+                    _ => return true,
+                };
+                if let Some(value) = value {
+                    layout.push(Attribute {
+                        name: attr.name.clone(),
+                        value,
+                    });
+                }
+                false
+            });
+        }
+        layout
     }
 
     /// Convert html5ever attributes to Citadel attributes with security filtering
@@ -181,14 +208,15 @@ impl TreeSink for HtmlTreeSink {
     fn create_element(
         &mut self,
         name: QualName,
-        attrs: Vec<HtmlAttribute>,
+        mut attrs: Vec<HtmlAttribute>,
         _flags: ElementFlags,
     ) -> Self::Handle {
         let tag_name = name.local.as_ref();
 
         // For parsing compatibility, create ALL elements but apply security filtering to content
         // This prevents html5ever parsing errors while maintaining security
-        let safe_attrs = if self.display_forms
+        let layout = self.take_layout_attributes(&mut attrs);
+        let mut safe_attrs = if self.for_display
             && matches!(
                 tag_name,
                 "form" | "input" | "button" | "fieldset" | "link" | "style" | "meta" | "base"
@@ -232,7 +260,6 @@ impl TreeSink for HtmlTreeSink {
                                     | "placeholder"
                                     | "disabled"
                                     | "readonly"
-                                    | "hidden"
                                     | "form"
                                     | "formaction"
                                     | "formmethod"
@@ -253,6 +280,8 @@ impl TreeSink for HtmlTreeSink {
             // For blocked elements, strip all attributes to minimize attack surface
             Vec::new()
         };
+
+        safe_attrs.extend(layout);
 
         // Create the element regardless of security status - security is applied at render time
         match self
@@ -359,8 +388,9 @@ impl TreeSink for HtmlTreeSink {
         }
     }
 
-    fn add_attrs_if_missing(&mut self, target: &Self::Handle, attrs: Vec<HtmlAttribute>) {
-        let safe_attrs = self.convert_attributes(attrs);
+    fn add_attrs_if_missing(&mut self, target: &Self::Handle, mut attrs: Vec<HtmlAttribute>) {
+        let mut safe_attrs = self.take_layout_attributes(&mut attrs);
+        safe_attrs.extend(self.convert_attributes(attrs));
 
         if let Some(mut node_guard) = self.dom.get_node_mut(target) {
             if let Some(current_attrs) = node_guard.element_attributes_mut() {

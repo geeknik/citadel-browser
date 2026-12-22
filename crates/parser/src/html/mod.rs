@@ -38,10 +38,10 @@ pub fn parse_html_from_reader<R: Read>(
 fn parse_reader(
     mut input: impl Read,
     security_context: Arc<SecurityContext>,
-    display_forms: bool,
+    for_display: bool,
 ) -> Result<Dom, ParserError> {
     let mut sink = tree_sink::HtmlTreeSink::new(security_context);
-    sink.display_forms = display_forms;
+    sink.for_display = for_display;
     let mut parser = parse_document(sink, Default::default()).from_utf8();
 
     // Limit work after a rejected insertion to the remainder of this chunk.
@@ -83,7 +83,7 @@ mod tests {
 
     #[test]
     fn form_metadata_is_scoped_to_isolated_layout() {
-        let html = r#"<form method="post" enctype="multipart/form-data" target="_blank"><input type="password" value="discard" onclick="bad"></form>"#;
+        let html = r#"<p hidden="discard" style="background:url(/discard); display:none">text</p><form method="post" enctype="multipart/form-data" target="_blank"><input type="password" value="discard" onclick="bad"></form>"#;
         let context = Arc::new(SecurityContext::new(15));
         let ordinary = parse_html(html, context.clone()).unwrap();
         let display = parse_for_display(html, context).unwrap();
@@ -92,6 +92,13 @@ mod tests {
             let guard = node.read().unwrap();
             guard.as_element().unwrap().get_attribute(key)
         };
+        assert_eq!(attr(&ordinary, "p", "hidden"), None);
+        assert_eq!(attr(&ordinary, "p", "style"), None);
+        assert_eq!(attr(&display, "p", "hidden").as_deref(), Some(""));
+        assert_eq!(
+            attr(&display, "p", "style").as_deref(),
+            Some("display:none")
+        );
         assert_eq!(attr(&ordinary, "form", "method"), None);
         assert_eq!(attr(&ordinary, "form", "enctype"), None);
         assert_eq!(

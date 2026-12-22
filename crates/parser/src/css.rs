@@ -650,14 +650,20 @@ impl CitadelCssParser {
 
     /// Calculate specificity for CSS selectors
     fn calculate_specificity(&self, selector: &str) -> u32 {
-        let mut specificity = 0;
-
-        // Simple specificity calculation
-        specificity += selector.matches('#').count() as u32 * 100; // IDs
-        specificity += selector.matches('.').count() as u32 * 10; // Classes
-        specificity += selector.matches(|c: char| c.is_alphabetic()).count() as u32; // Elements
-
-        specificity
+        // Count components in the selector forms supported by selector_matches.
+        // Two classes have equal specificity regardless of their name lengths.
+        let selector = selector.trim();
+        if selector == "*" {
+            0
+        } else if selector.starts_with('#') {
+            100
+        } else if selector.starts_with('.') {
+            10
+        } else if selector.contains('.') {
+            11
+        } else {
+            1
+        }
     }
 
     /// Check for dangerous CSS patterns
@@ -721,6 +727,53 @@ impl CitadelCssParser {
     }
 }
 
+// Only retain a validated display keyword. Other inline CSS, including URLs,
+// must not be copied into the isolated DOM or its script snapshot.
+fn display_keyword(value: &str) -> Option<&'static str> {
+    [
+        "none",
+        "block",
+        "inline",
+        "inline-block",
+        "flex",
+        "grid",
+        "table",
+        "table-row",
+        "table-cell",
+        "contents",
+        "list-item",
+        "inline-flex",
+        "inline-grid",
+    ]
+    .into_iter()
+    .find(|keyword| value.eq_ignore_ascii_case(keyword))
+}
+
+pub(crate) fn inline_display(style: &str) -> Option<String> {
+    let mut input = cssparser::ParserInput::new(style);
+    let mut parser = CssParserImpl::new(&mut input);
+    let mut winner = None;
+    while !parser.is_exhausted() {
+        let declaration =
+            parser.parse_until_after::<_, _, ()>(cssparser::Delimiter::Semicolon, |decl| {
+                decl.expect_ident_matching("display")?;
+                decl.expect_colon()?;
+                let keyword = display_keyword(decl.expect_ident()?);
+                let important = decl.try_parse(cssparser::parse_important).is_ok();
+                Ok((keyword, important))
+            });
+        if let Ok((Some(keyword), important)) = declaration {
+            if important || !matches!(winner, Some((_, true))) {
+                winner = Some((keyword, important));
+            }
+        }
+    }
+    winner.map(|(keyword, important)| {
+        let suffix = if important { "!important" } else { "" };
+        format!("display:{keyword}{suffix}")
+    })
+}
+
 impl CitadelStylesheet {
     /// Create a new empty stylesheet
     pub fn new(security_context: Arc<SecurityContext>) -> Self {
@@ -738,6 +791,44 @@ impl CitadelStylesheet {
     /// Add a rule to the stylesheet
     pub fn add_rule(&mut self, rule: StyleRule) {
         self.rules.push(rule);
+    }
+
+    /// Resolve display suppression before emitting text, controls or image requests.
+    /// The display parser only retains a single normalized inline declaration.
+    pub fn is_display_none(
+        &self,
+        tag: &str,
+        classes: &[String],
+        id: Option<&str>,
+        inline: Option<&str>,
+    ) -> bool {
+        let mut winner = None;
+        for rule in &self.rules {
+            if !self.selector_matches(&rule.selectors, tag, classes, id) {
+                continue;
+            }
+            for decl in &rule.declarations {
+                if !decl.property.eq_ignore_ascii_case("display") {
+                    continue;
+                }
+                let Some(keyword) = display_keyword(&decl.value) else {
+                    continue;
+                };
+                let priority = (decl.important, rule.specificity);
+                if winner.is_none_or(|(previous, _)| priority >= previous) {
+                    winner = Some((priority, keyword == "none"));
+                }
+            }
+        }
+        if let Some(value) = inline.and_then(|s| s.strip_prefix("display:")) {
+            if let Some(important) = value.strip_suffix("!important") {
+                return important == "none";
+            }
+            if !matches!(winner, Some(((true, _), _))) {
+                return value == "none";
+            }
+        }
+        winner.is_some_and(|(_, hidden)| hidden)
     }
 
     /// Compute styles for an element using Taffy layout engine
