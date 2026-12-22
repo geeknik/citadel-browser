@@ -1,11 +1,11 @@
 //! Phase 2: Rendering Reality Check
 //!
-//! Tests the rendering pipeline against 11 locked target sites.
+//! Checks HTML parsing and layout on a fixed set of public pages.
 //! Reports what works, what breaks, and categorizes gaps.
 //!
 //! Run: cargo run -p citadel-parser --example rendering_audit
 
-use citadel_parser::html::parse_html;
+use citadel_parser::html::parse_for_display;
 use citadel_parser::security::SecurityContext;
 use citadel_parser::{compute_layout, parse_css, CitadelStylesheet};
 use std::sync::Arc;
@@ -17,6 +17,7 @@ struct SiteResult {
     fetch_size: usize,
     parse_ok: bool,
     elements_count: usize,
+    element_depth: usize,
     text_content_len: usize,
     css_rules: usize,
     layout_ok: bool,
@@ -59,9 +60,17 @@ fn main() {
         result.duration_ms = duration;
 
         if result.parse_ok && result.layout_ok {
+            let status = if result.errors.is_empty()
+                && result.layout_nodes > 0
+                && result.text_content_len > 0
+            {
+                "OK"
+            } else {
+                "PARTIAL"
+            };
             println!(
-                "OK ({} elements, {} layout nodes, {}ms)",
-                result.elements_count, result.layout_nodes, duration
+                "{status} ({} elements, depth {}, {} layout nodes, {}ms)",
+                result.elements_count, result.element_depth, result.layout_nodes, duration
             );
         } else if result.fetch_ok && result.parse_ok {
             println!(
@@ -92,6 +101,7 @@ async fn test_site(url: &str) -> SiteResult {
         fetch_size: 0,
         parse_ok: false,
         elements_count: 0,
+        element_depth: 0,
         text_content_len: 0,
         css_rules: 0,
         layout_ok: false,
@@ -109,11 +119,7 @@ async fn test_site(url: &str) -> SiteResult {
             return result;
         }
     };
-    let headers = vec![(
-        "User-Agent".to_string(),
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Citadel/0.0.1-alpha".to_string(),
-    )];
-    let html = match citadel_networking::https_fetch(&parsed, &headers).await {
+    let html = match citadel_networking::https_fetch(&parsed, &[]).await {
         Ok(response) => {
             if !(200..300).contains(&response.status) {
                 result.errors.push(format!("HTTP {}", response.status));
@@ -131,15 +137,24 @@ async fn test_site(url: &str) -> SiteResult {
     };
 
     // Step 2: Parse HTML
-    let security_context = Arc::new(SecurityContext::new(10));
-    let dom = match parse_html(&html, security_context.clone()) {
+    let dom = match parse_for_display(&html, Arc::new(SecurityContext::for_web_page())) {
         Ok(dom) => {
             result.parse_ok = true;
             result.text_content_len = dom.get_text_content().len();
 
-            // Count elements
-            let all_elements = dom.get_elements_by_tag_name("*");
-            result.elements_count = all_elements.len();
+            // Count actual elements and their depth, excluding text and comments.
+            let mut stack = vec![(dom.root(), 0)];
+            while let Some((handle, depth)) = stack.pop() {
+                let node = handle.read().expect("parsed DOM node");
+                let depth = if node.is_element() {
+                    result.elements_count += 1;
+                    result.element_depth = result.element_depth.max(depth + 1);
+                    depth + 1
+                } else {
+                    depth
+                };
+                stack.extend(node.children().iter().map(|child| (child.clone(), depth)));
+            }
 
             // Count script tags
             let scripts = dom.get_elements_by_tag_name("script");
@@ -154,6 +169,7 @@ async fn test_site(url: &str) -> SiteResult {
     };
 
     // Step 3: Extract and parse inline CSS
+    let security_context = Arc::new(SecurityContext::new(10));
     let mut combined_css = String::new();
     let style_elements = dom.get_elements_by_tag_name("style");
     for style_handle in &style_elements {
@@ -226,27 +242,17 @@ fn print_summary(results: &[SiteResult]) {
             short_url, fetch, parse, css, layout, r.duration_ms
         );
 
-        if r.parse_ok && r.layout_ok && r.text_content_len > 0 {
+        if r.parse_ok && r.layout_nodes > 0 && r.text_content_len > 0 {
             pass_count += 1;
         }
     }
 
     println!("{}", "-".repeat(80));
     println!(
-        "\nRendering pipeline success: {}/{} sites",
+        "\nPages with text and nonempty layout: {}/{} (visual fidelity untested)",
         pass_count,
         results.len()
     );
-    println!(
-        "Success criterion: 3/{} sites render recognizably (2 from Tier 1/2)",
-        results.len()
-    );
-
-    if pass_count >= 3 {
-        println!("STATUS: CRITERION MET");
-    } else {
-        println!("STATUS: CRITERION NOT MET (need {} more)", 3 - pass_count);
-    }
 }
 
 fn print_gap_analysis(results: &[SiteResult]) {
@@ -267,7 +273,7 @@ fn print_gap_analysis(results: &[SiteResult]) {
                 r.errors.first().map(|s| s.as_str()).unwrap_or("unknown")
             ));
         }
-        if r.fetch_ok && !r.layout_ok {
+        if r.parse_ok && !r.layout_ok {
             layout_gaps.push(format!(
                 "{}: {}",
                 r.url,
@@ -278,7 +284,7 @@ fn print_gap_analysis(results: &[SiteResult]) {
                     .unwrap_or("unknown layout error")
             ));
         }
-        if r.css_rules == 0 && r.fetch_ok {
+        if r.css_rules == 0 && r.parse_ok {
             css_gaps.push(format!(
                 "{}: No inline CSS parsed (external stylesheets not loaded)",
                 r.url
@@ -323,6 +329,6 @@ fn print_gap_analysis(results: &[SiteResult]) {
     let total_scripts: usize = results.iter().map(|r| r.js_scripts_found).sum();
     println!("\nAggregate stats:");
     println!("  Total elements parsed: {}", total_elements);
-    println!("  Total text content: {} chars", total_text);
+    println!("  Total text content: {} bytes", total_text);
     println!("  Total script tags found: {}", total_scripts);
 }
