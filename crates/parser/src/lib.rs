@@ -336,29 +336,11 @@ mod tests {
     }
 
     #[test]
-    fn test_nested_html_content_or_limit_error() {
-        let mut html = String::from("<html><body>");
-        for _ in 0..20 {
-            html.push_str("<div>");
-        }
-        html.push_str("Content");
-        for _ in 0..20 {
-            html.push_str("</div>");
-        }
-        html.push_str("</body></html>");
-
-        let security_context = create_test_security_context();
-        let result = parse_html(&html, security_context);
-
-        match result {
-            Ok(dom) => assert_eq!(dom.get_text_content(), "Content"),
-            Err(
-                ParserError::NestingTooDeep(_)
-                | ParserError::SecurityViolation(_)
-                | ParserError::ResourceLimitExceeded(_),
-            ) => {}
-            Err(e) => panic!("Unexpected parsing error: {e}"),
-        }
+    fn test_unclosed_html_exceeds_depth_limit() {
+        assert!(matches!(
+            parse_html(&"<div>".repeat(100), create_test_security_context()),
+            Err(ParserError::NestingTooDeep(10))
+        ));
     }
 
     #[test]
@@ -439,10 +421,10 @@ mod tests {
 
         assert!(title.contains("Test & Entities"));
 
-        // The HTML sanitizer may add spaces to break up potentially dangerous patterns
-        // So we check for the core content rather than exact formatting
-        assert!(content.contains("s cript") && content.contains("a lert"));
-        assert!(content.contains("Q uoted text"));
+        // Decoded entities remain literal text, even when they spell markup.
+        assert!(content.contains("<script>alert('test');</script>"));
+        assert!(content.contains(r#""Quoted text""#));
+        assert!(dom.query_selector("script").is_none());
     }
 
     #[test]

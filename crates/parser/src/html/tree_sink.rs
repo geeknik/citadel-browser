@@ -20,7 +20,8 @@ lazy_static::lazy_static! {
 }
 
 use crate::dom::metrics::DomMetrics;
-use crate::dom::{Attribute, Dom, NodeBuilder, NodeHandle};
+use crate::dom::{Attribute, Dom, NodeBuilder, NodeData, NodeHandle};
+use crate::error::ParserError;
 use crate::security::SecurityContext;
 
 /// Minimal working TreeSink implementation for html5ever
@@ -35,8 +36,9 @@ pub struct HtmlTreeSink {
     /// Security context for policy enforcement
     security_context: Arc<SecurityContext>,
     pub(super) display_forms: bool,
-    /// Document quirks mode
-    quirks_mode: QuirksMode,
+    // html5ever callbacks cannot return errors. Stop attaching nodes on failure.
+    pub(super) error: Option<ParserError>,
+    depths: HashMap<usize, usize>,
     /// Document root handle
     document_handle: NodeHandle,
     /// Map of node handles to their element names (CRITICAL for html5ever)
@@ -46,7 +48,10 @@ pub struct HtmlTreeSink {
 impl HtmlTreeSink {
     /// Create a new TreeSink
     pub fn new(security_context: Arc<SecurityContext>) -> Self {
-        let dom = Dom::new();
+        let dom = Dom {
+            security_context: security_context.clone(),
+            ..Dom::new()
+        };
         let metrics = Arc::new(DomMetrics::new());
         let node_builder = Arc::new(NodeBuilder::new(metrics, security_context.clone()));
         let document_handle = dom.root();
@@ -56,7 +61,8 @@ impl HtmlTreeSink {
             node_builder,
             security_context,
             display_forms: false,
-            quirks_mode: QuirksMode::NoQuirks,
+            error: None,
+            depths: HashMap::new(),
             document_handle,
             element_names: HashMap::new(),
         }
@@ -65,6 +71,41 @@ impl HtmlTreeSink {
     /// Get a unique ID for a handle (using Arc pointer address)
     fn get_handle_id(&self, handle: &NodeHandle) -> usize {
         Arc::as_ptr(handle) as *const _ as usize
+    }
+
+    fn depth(&self, node: &NodeHandle) -> usize {
+        self.depths
+            .get(&self.get_handle_id(node))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    // Count actual element ancestry, including implied elements. During HTML
+    // recovery an existing subtree can move deeper. Keep its greatest depth
+    // because Dom::remove_node currently leaves the old attachment in place.
+    fn check_attachment(&mut self, child: &NodeHandle, parent_depth: usize) -> bool {
+        if self.error.is_some() {
+            return false;
+        }
+        let mut pending = Vec::new();
+        let mut next = Some((child.clone(), parent_depth));
+        while let Some((handle, depth)) = next {
+            let Ok(node) = handle.read() else {
+                self.error = Some(ParserError::HtmlParseError("Cannot read DOM node".into()));
+                return false;
+            };
+            if node.is_element() && self.depth(&handle) <= depth {
+                let limit = self.security_context.max_nesting_depth();
+                if depth >= limit {
+                    self.error = Some(ParserError::NestingTooDeep(limit));
+                    return false;
+                }
+                self.depths.insert(self.get_handle_id(&handle), depth + 1);
+                pending.extend(node.children.iter().map(|c| (c.clone(), depth + 1)));
+            }
+            next = pending.pop();
+        }
+        true
     }
 
     /// Convert html5ever attributes to Citadel attributes with security filtering
@@ -89,20 +130,18 @@ impl HtmlTreeSink {
 }
 
 impl TreeSink for HtmlTreeSink {
-    type Output = (Dom, QuirksMode);
+    type Output = Result<Dom, ParserError>;
     type Handle = NodeHandle;
 
     fn finish(self) -> Self::Output {
-        (self.dom, self.quirks_mode)
+        self.error.map_or(Ok(self.dom), Err)
     }
 
     fn parse_error(&mut self, _msg: Cow<'static, str>) {
         // html5ever recovers from these errors. Its messages can include page content.
     }
 
-    fn set_quirks_mode(&mut self, mode: QuirksMode) {
-        self.quirks_mode = mode;
-    }
+    fn set_quirks_mode(&mut self, _mode: QuirksMode) {}
 
     fn get_document(&mut self) -> Self::Handle {
         self.document_handle.clone()
@@ -112,7 +151,11 @@ impl TreeSink for HtmlTreeSink {
         // For template elements, create a document fragment
         // In a minimal implementation, we can return the target itself
         match self.node_builder.create_document_fragment() {
-            Ok(fragment) => fragment,
+            Ok(fragment) => {
+                self.depths
+                    .insert(self.get_handle_id(&fragment), self.depth(target));
+                fragment
+            }
             Err(_) => target.clone(),
         }
     }
@@ -219,6 +262,7 @@ impl TreeSink for HtmlTreeSink {
             Ok(handle) => {
                 // CRITICAL: Store the element name for elem_name() method
                 let handle_id = self.get_handle_id(&handle);
+                self.depths.remove(&handle_id);
                 self.element_names.insert(handle_id, name);
                 handle
             }
@@ -228,6 +272,7 @@ impl TreeSink for HtmlTreeSink {
                     .node_builder
                     .comment(format!("error creating: {}", tag_name));
                 let handle_id = self.get_handle_id(&placeholder);
+                self.depths.remove(&handle_id);
                 self.element_names.insert(handle_id, name);
                 placeholder
             }
@@ -244,15 +289,29 @@ impl TreeSink for HtmlTreeSink {
     }
 
     fn append(&mut self, parent: &Self::Handle, child: NodeOrText<Self::Handle>) {
+        if self.error.is_some() {
+            return;
+        }
         match child {
             NodeOrText::AppendNode(child_handle) => {
-                self.dom.append_child(parent, child_handle);
+                if self.check_attachment(&child_handle, self.depth(parent)) {
+                    self.dom.append_child(parent, child_handle);
+                }
             }
             NodeOrText::AppendText(text) => {
-                // For parsing compatibility, allow text content but apply minimal sanitization
-                // More comprehensive sanitization happens at render time
-                let text_str = text.to_string();
-                self.dom.append_text(parent, text_str);
+                // A read boundary must not split one text node into two.
+                let last = self
+                    .dom
+                    .get_node(parent)
+                    .and_then(|p| p.children.last().cloned());
+                if let Some(mut node) = last.as_ref().and_then(|n| self.dom.get_node_mut(n)) {
+                    if let NodeData::Text(previous) = &mut node.data {
+                        previous.push_str(&text);
+                        self.dom.metrics.add_text_content(text.len());
+                        return;
+                    }
+                }
+                self.dom.append_text(parent, text.to_string());
             }
         }
     }
@@ -264,7 +323,9 @@ impl TreeSink for HtmlTreeSink {
     ) {
         match new_node {
             NodeOrText::AppendNode(node_handle) => {
-                self.dom.insert_before(sibling, node_handle);
+                if self.check_attachment(&node_handle, self.depth(sibling).saturating_sub(1)) {
+                    self.dom.insert_before(sibling, node_handle);
+                }
             }
             NodeOrText::AppendText(text) => {
                 let text_str = text.to_string();
@@ -321,6 +382,18 @@ impl TreeSink for HtmlTreeSink {
     }
 
     fn reparent_children(&mut self, node: &Self::Handle, new_parent: &Self::Handle) {
+        let depth = self.depth(new_parent);
+        {
+            let Ok(source) = node.read() else {
+                self.error = Some(ParserError::HtmlParseError("Cannot read DOM node".into()));
+                return;
+            };
+            for child in &source.children {
+                if !self.check_attachment(child, depth) {
+                    return;
+                }
+            }
+        }
         self.dom.reparent_children(node, new_parent);
     }
 
@@ -335,5 +408,32 @@ impl TreeSink for HtmlTreeSink {
     fn pop(&mut self, _node: &Self::Handle) {
         // html5ever manages its own element stack internally
         // This is just a notification that an element was closed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use html5ever::{local_name, namespace_url, ns};
+
+    #[test]
+    fn reparenting_checks_descendants_before_moving_children() {
+        let mut sink = HtmlTreeSink::new(Arc::new(SecurityContext::new(3)));
+        let document = sink.get_document();
+        let [source, child, leaf, parent, target] = std::array::from_fn(|_| {
+            sink.create_element(
+                QualName::new(None, ns!(html), local_name!("div")),
+                Vec::new(),
+                ElementFlags::default(),
+            )
+        });
+        sink.append(&document, NodeOrText::AppendNode(source.clone()));
+        sink.append(&source, NodeOrText::AppendNode(child.clone()));
+        sink.append(&child, NodeOrText::AppendNode(leaf));
+        sink.append(&document, NodeOrText::AppendNode(parent.clone()));
+        sink.append(&parent, NodeOrText::AppendNode(target.clone()));
+        sink.reparent_children(&source, &target);
+        assert!(target.read().unwrap().children.is_empty());
+        assert!(matches!(sink.finish(), Err(ParserError::NestingTooDeep(3))));
     }
 }

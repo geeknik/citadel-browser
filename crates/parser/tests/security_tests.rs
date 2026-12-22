@@ -60,26 +60,38 @@ fn test_malformed_html_resilience() {
 }
 
 #[test]
-fn test_nested_html_preserves_content_or_reports_a_limit() {
-    let mut html = String::from("<html><body>");
-    for i in 0..20 {
-        html.push_str(&format!("<div id='level{}'>\n", i));
-    }
-    html.push_str("<p>Deep content</p>\n");
-    for _ in 0..20 {
-        html.push_str("</div>\n");
-    }
-    html.push_str("</body></html>");
+fn nesting_counts_elements_including_implicit_wrappers() {
+    use citadel_parser::html::{parse_for_display, parse_html_from_reader};
 
-    match parse_html(&html, create_strict_security_context()) {
-        Ok(dom) => assert_eq!(dom.get_text_content(), "Deep content"),
-        Err(
-            ParserError::NestingTooDeep(_)
-            | ParserError::ResourceLimitExceeded(_)
-            | ParserError::SecurityViolation(_),
-        ) => {}
-        Err(e) => panic!("Unexpected nesting error: {e}"),
+    let context = create_strict_security_context();
+    let parse_all = |html: &str| {
+        [
+            parse_html(html, context.clone()),
+            parse_for_display(html, context.clone()),
+            parse_html_from_reader(html.as_bytes(), context.clone()),
+        ]
+    };
+    for result in parse_all("<div><p><b>one<!--comment--></b><i>two</i></p></div>") {
+        let dom = result.unwrap();
+        assert!(Arc::ptr_eq(&dom.security_context, &context));
+        assert!(dom.get_text_content().contains("two"));
     }
+    for html in [
+        "<div><p><b><br></b></p></div>",
+        "<table><tr><td>implicit tbody",
+        "<body><template><div><p><b>nested",
+    ] {
+        for result in parse_all(html) {
+            assert!(
+                matches!(result, Err(ParserError::NestingTooDeep(5))),
+                "{html}"
+            );
+        }
+    }
+    assert!(matches!(
+        parse_html("", Arc::new(SecurityContext::new(0))),
+        Err(ParserError::NestingTooDeep(0))
+    ));
 }
 
 #[test]

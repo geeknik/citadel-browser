@@ -9,12 +9,13 @@ use crate::dom::Dom;
 use crate::error::ParserError;
 use crate::security::SecurityContext;
 use std::default::Default;
-use std::io::Cursor;
+use std::io::{ErrorKind, Read};
 use std::sync::Arc;
 
-/// Parse an HTML string into a DOM tree
+/// Parse an HTML string into a DOM tree. The document is at depth zero.
+/// All elements, including implicit html5ever wrappers, count toward the limit.
 pub fn parse_html(html: &str, security_context: Arc<SecurityContext>) -> Result<Dom, ParserError> {
-    parse_string(html, security_context, false)
+    parse_reader(html.as_bytes(), security_context, false)
 }
 
 /// For isolated layout only. Retained form metadata is untrusted, including
@@ -23,54 +24,62 @@ pub fn parse_for_display(
     html: &str,
     security_context: Arc<SecurityContext>,
 ) -> Result<Dom, ParserError> {
-    parse_string(html, security_context, true)
+    parse_reader(html.as_bytes(), security_context, true)
 }
 
-fn parse_string(
-    html: &str,
+/// Parses an HTML document from a reader.
+pub fn parse_html_from_reader<R: Read>(
+    input: R,
+    security_context: Arc<SecurityContext>,
+) -> Result<Dom, ParserError> {
+    parse_reader(input, security_context, false)
+}
+
+fn parse_reader(
+    mut input: impl Read,
     security_context: Arc<SecurityContext>,
     display_forms: bool,
 ) -> Result<Dom, ParserError> {
-    let mut html_sink = tree_sink::HtmlTreeSink::new(security_context);
-    html_sink.display_forms = display_forms;
+    let mut sink = tree_sink::HtmlTreeSink::new(security_context);
+    sink.display_forms = display_forms;
+    let mut parser = parse_document(sink, Default::default()).from_utf8();
 
-    // Use TendrilSink trait to parse HTML
-    let parser = parse_document(html_sink, Default::default());
-
-    // Parse the HTML - parser.one() returns (Dom, QuirksMode) directly, not a Result
-    let (dom, _quirks_mode) = parser.one(html);
-    Ok(dom)
-}
-
-/// Parses an HTML document from a reader
-pub fn parse_html_from_reader<R: std::io::Read>(
-    mut input: R,
-    security_context: Arc<SecurityContext>,
-) -> Result<Dom, ParserError> {
-    let html_sink = tree_sink::HtmlTreeSink::new(security_context);
-
-    // Read input into a buffer first
-    let mut buffer = Vec::new();
-    if let Err(e) = input.read_to_end(&mut buffer) {
-        return Err(ParserError::IoError(e.to_string()));
-    }
-    let mut cursor = Cursor::new(buffer);
-
-    // Use parse_document from html5ever, providing our custom sink
-    let dom_result = parse_document(html_sink, Default::default())
-        .from_utf8()
-        .read_from(&mut cursor);
-
-    // Handle potential errors from read_from
-    match dom_result {
-        Ok((dom, _)) => Ok(dom),
-        Err(e) => Err(ParserError::HtmlParseError(e.to_string())),
+    // Limit work after a rejected insertion to the remainder of this chunk.
+    // Keep the decoder alive across reads for split UTF-8 sequences.
+    let mut buffer = [0; 8192];
+    loop {
+        match input.read(&mut buffer) {
+            Ok(0) => return parser.finish(),
+            Ok(n) => parser.process(buffer[..n].into()),
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(ParserError::IoError(e.to_string())),
+        }
+        if let Some(error) = parser.inner_sink.tokenizer.sink.sink.error.take() {
+            return Err(error);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reader_stops_after_depth_error() {
+        let input = "<div>".repeat(10_000);
+        let mut remaining = input.as_bytes();
+        let result = parse_html_from_reader(&mut remaining, Arc::new(SecurityContext::new(4)));
+        assert!(matches!(result, Err(ParserError::NestingTooDeep(4))));
+        assert!(!remaining.is_empty());
+    }
+
+    #[test]
+    fn reader_decodes_utf8_across_reads() {
+        let bytes = "<p>café</p>".as_bytes();
+        let input = bytes[..7].chain(&bytes[7..]);
+        let dom = parse_html_from_reader(input, Arc::new(SecurityContext::new(3))).unwrap();
+        assert_eq!(dom.get_text_content(), "café");
+    }
 
     #[test]
     fn form_metadata_is_scoped_to_isolated_layout() {
