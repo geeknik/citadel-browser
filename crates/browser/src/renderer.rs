@@ -5,6 +5,7 @@
 //! This brings the DESIGN.md vision to life with proper web page rendering.
 
 pub mod forms;
+mod inline;
 mod links;
 
 use crate::app::Message;
@@ -396,10 +397,17 @@ impl CitadelRenderer {
         &self,
         content: &citadel_tabs::RenderedContent,
     ) -> Element<'_, Message> {
-        use citadel_tabs::DisplayKind;
+        use iced::widget::tooltip;
         let mut col = Column::new().spacing(0).padding(16).width(Length::Fill);
 
-        for (index, item) in content.display_list.iter().enumerate() {
+        let mut start = 0;
+        for runs in content
+            .display_list
+            .chunk_by(|_, next| next.inline_space.is_some())
+        {
+            let index = start;
+            start += runs.len();
+            let item = &runs[0];
             // CSS top margin (transparent gap above the box).
             if item.margin_top > 0.0 {
                 col = col.push(Space::with_height(Length::Fixed(item.margin_top)));
@@ -415,29 +423,38 @@ impl CitadelRenderer {
                 col = col.push(self.control_widget(index, control, &item.text));
                 continue;
             }
-            let color = Color::from_rgb8(item.color[0], item.color[1], item.color[2]);
-            let label = match (item.kind, &item.href) {
-                (DisplayKind::Link, Some(href)) => format!("{}  ({})", item.text, href),
-                _ => item.text.clone(),
-            };
-            let mut widget: iced::widget::Text<iced::Theme> =
-                text(label).size(item.font_size).style(color);
-            if item.bold {
-                widget = widget.font(Font {
-                    weight: iced::font::Weight::Bold,
-                    ..Font::DEFAULT
-                });
+            let mut paragraph = inline::Paragraph::default();
+            for (offset, run) in runs.iter().enumerate() {
+                let color = Color::from_rgb8(run.color[0], run.color[1], run.color[2]);
+                let mut label = text(run.text.clone()).size(run.font_size).style(color);
+                if run.bold {
+                    label = label.font(Font {
+                        weight: iced::font::Weight::Bold,
+                        ..Font::DEFAULT
+                    });
+                }
+                let widget = match (&run.href, self.link_message(index + offset)) {
+                    (Some(target), Some(message)) => tooltip(
+                        button(label)
+                            .padding(0)
+                            .style(theme::Button::Text)
+                            .on_press(message),
+                        text(target.clone()).size(14),
+                        tooltip::Position::Bottom,
+                    )
+                    .style(theme::Container::Box)
+                    .snap_within_viewport(true)
+                    .into(),
+                    _ => label.into(),
+                };
+                let gap = if run.inline_space == Some(true) {
+                    run.font_size * 0.25
+                } else {
+                    0.0
+                };
+                paragraph.push(widget, gap);
             }
-
-            let widget: Element<Message> = if let Some(message) = self.link_message(index) {
-                button(widget)
-                    .padding(0)
-                    .style(theme::Button::Text)
-                    .on_press(message)
-                    .into()
-            } else {
-                widget.into()
-            };
+            let widget = paragraph.element();
 
             // Wrap in a box with CSS background / border / padding when present.
             let has_box =

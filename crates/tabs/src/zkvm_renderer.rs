@@ -81,6 +81,10 @@ pub struct DisplayItem {
     pub kind: DisplayKind,
     /// Sanitized, whitespace-collapsed text content.
     pub text: String,
+    /// None starts a block. A continuation has either a collapsed space (true)
+    /// or no gap (false) before it. The gap is outside the link hit area.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_space: Option<bool>,
     /// Sanitized link target, if this item is a link.
     pub href: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1051,6 +1055,7 @@ fn flush_inline(inline: &mut String, out: &mut Vec<DisplayItem>, style: &BlockSt
         kind: style.kind,
         text,
         href: None,
+        inline_space: None,
         control: None,
         x: 0.0,
         y: 0.0,
@@ -1068,59 +1073,31 @@ fn flush_inline(inline: &mut String, out: &mut Vec<DisplayItem>, style: &BlockSt
     });
 }
 
-/// Read an element node's classes and id for CSS selector matching.
-fn element_selectors(handle: &NodeHandle) -> (Vec<String>, Option<String>) {
-    match handle.read() {
-        Ok(node) => (node.classes().unwrap_or_default(), node.element_id()),
-        Err(_) => (Vec::new(), None),
-    }
+/// One accumulator per enclosing block, shared through inline wrappers.
+#[derive(Default)]
+struct InlineFlow {
+    text: String,
+    trailing_space: Option<bool>,
 }
 
-/// Push a sanitized link run, styled by the `a` cascade (default link blue).
-fn push_link(
-    handle: &NodeHandle,
-    href: Option<String>,
-    out: &mut Vec<DisplayItem>,
-    ctx: &StyleCtx,
-) {
-    let mut text = String::new();
-    collect_text(handle, &mut text, ctx);
-    let text = collapse_ws(&text);
-    if text.is_empty() {
-        return;
+impl InlineFlow {
+    fn flush(&mut self, out: &mut Vec<DisplayItem>, style: &BlockStyle) {
+        if self.text.is_empty() {
+            return;
+        }
+        let gap = self
+            .trailing_space
+            .map(|space| space || self.text.starts_with(char::is_whitespace));
+        let trailing = self.text.ends_with(char::is_whitespace);
+        let index = out.len();
+        flush_inline(&mut self.text, out, style);
+        if let Some(run) = out.get_mut(index) {
+            run.inline_space = gap;
+            self.trailing_space = Some(trailing);
+        } else if self.trailing_space.is_some() {
+            self.trailing_space = Some(true);
+        }
     }
-    let (classes, id) = element_selectors(handle);
-    let computed = ctx.sheet.compute_styles("a", &classes, id.as_deref());
-    let color = computed
-        .color
-        .as_ref()
-        .and_then(color_to_rgb)
-        .unwrap_or([20, 80, 200]);
-    let font_size = computed
-        .font_size
-        .as_ref()
-        .and_then(|l| length_to_px(l, ctx.vw, ctx.vh))
-        .filter(|s| *s > 0.0)
-        .unwrap_or(16.0);
-    out.push(DisplayItem {
-        kind: DisplayKind::Link,
-        text,
-        href,
-        control: None,
-        x: 0.0,
-        y: 0.0,
-        width: 0.0,
-        height: 0.0,
-        font_size,
-        bold: false,
-        color,
-        background: None,
-        border_color: None,
-        border_width: 0.0,
-        padding: 0.0,
-        margin_top: 4.0,
-        margin_bottom: 4.0,
-    });
 }
 
 fn collect_hidden(el: &citadel_parser::dom::Element, ctx: &StyleCtx, before: usize) {
@@ -1263,11 +1240,11 @@ fn collect_blocks(
     match &node.data {
         NodeData::Document => {
             let style = default_block_style("p", inherited_bold);
-            let mut inline = String::new();
+            let mut inline = InlineFlow::default();
             for child in node.children() {
                 collect_child(child, &mut inline, out, blocked, &style, ctx);
             }
-            flush_inline(&mut inline, out, &style);
+            inline.flush(out, &style);
         }
         NodeData::Text(t) => {
             let text = collapse_ws(t);
@@ -1388,24 +1365,16 @@ fn collect_blocks(
                 ctx
             };
 
-            // A link element becomes a single sanitized link run.
-            if tag == "a" {
-                let href = sanitize_href(el.get_attribute("href"), blocked);
-                drop(node);
-                push_link(handle, href, out, ctx);
-                return;
-            }
-
             // Cascade this element's style once and reuse it for its inline runs.
             let classes = node.classes().unwrap_or_default();
             let id = node.element_id();
             let style = resolve_block_style(ctx, &tag, &classes, id.as_deref(), inherited_bold);
-            let mut inline = String::new();
+            let mut inline = InlineFlow::default();
 
             for child in node.children() {
                 collect_child(child, &mut inline, out, blocked, &style, ctx);
             }
-            flush_inline(&mut inline, out, &style);
+            inline.flush(out, &style);
             if invalid_form.get() {
                 *blocked = blocked.saturating_add(1);
                 out.truncate(start);
@@ -1422,7 +1391,7 @@ fn collect_blocks(
 /// anchors produce their own sanitized runs instead of flattening them to text.
 fn collect_child(
     child: &NodeHandle,
-    inline: &mut String,
+    inline: &mut InlineFlow,
     out: &mut Vec<DisplayItem>,
     blocked: &mut usize,
     style: &BlockStyle,
@@ -1433,7 +1402,7 @@ fn collect_child(
         return;
     };
     match &node.data {
-        NodeData::Text(t) => inline.push_str(t),
+        NodeData::Text(t) => inline.text.push_str(t),
         NodeData::Element(el) => {
             let tag = el.local_name().to_ascii_lowercase();
             if SKIP_TAGS.contains(&tag.as_str()) {
@@ -1441,12 +1410,45 @@ fn collect_child(
             } else if suppressed(&node, ctx) {
                 // Check before flushing so hidden siblings cannot split a sentence.
                 collect_suppressed_fields(&node, ctx, out.len());
+            } else if tag == "a" {
+                let href = sanitize_href(el.get_attribute("href"), blocked);
+                let mut label = String::new();
+                for nested in node.children() {
+                    collect_text(nested, &mut label, ctx);
+                }
+                if label.trim().is_empty() {
+                    inline.text.push_str(&label);
+                    return;
+                }
+                inline.flush(out, style);
+                let classes = node.classes().unwrap_or_default();
+                let computed =
+                    ctx.sheet
+                        .compute_styles("a", &classes, node.element_id().as_deref());
+                let mut link = *style;
+                link.kind = DisplayKind::Link;
+                link.color = computed
+                    .color
+                    .as_ref()
+                    .and_then(color_to_rgb)
+                    .unwrap_or([20, 80, 200]);
+                link.font_size = computed
+                    .font_size
+                    .as_ref()
+                    .and_then(|l| length_to_px(l, ctx.vw, ctx.vh))
+                    .filter(|s| *s > 0.0)
+                    .unwrap_or(style.font_size);
+                inline.text = label;
+                let index = out.len();
+                inline.flush(out, &link);
+                out[index].href = href;
             } else if INLINE_TAGS.contains(&tag.as_str()) {
                 for nested in node.children() {
                     collect_child(nested, inline, out, blocked, style, ctx);
                 }
             } else {
-                flush_inline(inline, out, style);
+                inline.flush(out, style);
+                inline.trailing_space = None;
                 drop(node);
                 collect_blocks(child, out, blocked, style.bold, ctx);
             }
@@ -1463,25 +1465,40 @@ fn layout_blocks(items: &mut [DisplayItem], content_width: f32) -> (f32, f32) {
     let frame: f32 = 16.0;
     let mut y = frame;
 
-    for item in items.iter_mut() {
-        // Box decoration (padding + border) inset on each side.
-        let inset = item.padding + item.border_width;
+    // Estimate each paragraph once. The host uses actual font metrics to wrap.
+    for block in items.chunk_by_mut(|_, next| next.inline_space.is_some()) {
+        let first = &block[0];
+        let inset = first.padding + first.border_width;
         let text_width = (cw - inset * 2.0).max(1.0);
-
-        let line_height = item.font_size * 1.4;
-        let avg_char = (item.font_size * 0.52).max(1.0);
-        let chars_per_line = ((text_width / avg_char).floor() as usize).max(1);
-        let n_chars = item.text.chars().count().max(1);
-        let lines = n_chars.div_ceil(chars_per_line).max(1);
-        let text_height = (lines as f32) * line_height + item.font_size * 0.4;
-        let box_height = text_height + inset * 2.0;
-
-        y += item.margin_top;
-        item.x = 0.0;
-        item.y = y;
-        item.width = cw;
-        item.height = box_height;
-        y += box_height + item.margin_bottom;
+        y += first.margin_top;
+        let bottom = first.margin_bottom;
+        let mut x = 0.0;
+        let mut line_height: f32 = 0.0;
+        for item in block {
+            let avg_char = (item.font_size * 0.52).max(1.0);
+            let gap = if item.inline_space == Some(true) {
+                avg_char
+            } else {
+                0.0
+            };
+            let width = item.text.chars().count().max(1) as f32 * avg_char;
+            if x + gap + width > text_width {
+                y += line_height;
+                x = 0.0;
+                line_height = 0.0;
+            } else {
+                x += gap;
+            }
+            item.x = x;
+            item.y = y;
+            item.width = width.min(text_width);
+            item.height = (width / text_width).ceil().max(1.0) * item.font_size * 1.4
+                + item.font_size * 0.4
+                + inset * 2.0;
+            line_height = line_height.max(item.height);
+            x += width;
+        }
+        y += line_height + bottom;
     }
 
     (cw, y + frame)
