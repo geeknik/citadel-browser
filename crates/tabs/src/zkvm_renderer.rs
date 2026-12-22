@@ -79,7 +79,7 @@ pub const MAX_VALUE_BYTES: usize = 2048;
 pub struct DisplayItem {
     /// Semantic kind for host styling.
     pub kind: DisplayKind,
-    /// Sanitized, whitespace-collapsed text content.
+    /// Sanitized text, with whitespace preserved in preformatted blocks.
     pub text: String,
     /// None starts a block. A continuation has either a collapsed space (true)
     /// or no gap (false) before it. The gap is outside the link hit area.
@@ -101,6 +101,10 @@ pub struct DisplayItem {
     pub font_size: f32,
     /// Whether the run should render bold.
     pub bold: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub italic: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub monospace: bool,
     /// RGB colour for the run.
     pub color: [u8; 3],
     /// Block background colour (RGB), if the element sets one.
@@ -467,7 +471,7 @@ fn render_prepared(
     let content_width = resolve_content_width(&body, vw, vh);
 
     let mut items = Vec::new();
-    collect_blocks(&dom.root(), &mut items, &mut blocked, false, &ctx);
+    collect_blocks(&dom.root(), &mut items, &mut blocked, false, None, &ctx);
     let (_w, height) = layout_blocks(&mut items, content_width);
 
     // Run the page's own JS — only when explicitly opted in — through the privacy
@@ -988,6 +992,9 @@ fn sanitize_href(raw: Option<String>, blocked: &mut usize) -> Option<String> {
 #[derive(Debug, Clone, Copy)]
 struct BlockStyle {
     font_size: f32,
+    italic: bool,
+    monospace: bool,
+    preformatted: bool,
     bold: bool,
     color: [u8; 3],
     kind: DisplayKind,
@@ -1031,6 +1038,9 @@ fn default_block_style(tag: &str, inherited_bold: bool) -> BlockStyle {
     };
     BlockStyle {
         font_size,
+        italic: false,
+        monospace: tag == "pre",
+        preformatted: tag == "pre",
         bold,
         color,
         kind,
@@ -1046,8 +1056,13 @@ fn default_block_style(tag: &str, inherited_bold: bool) -> BlockStyle {
 /// Flush accumulated inline text as one block-level display item with a resolved
 /// (CSS-cascaded) style.
 fn flush_inline(inline: &mut String, out: &mut Vec<DisplayItem>, style: &BlockStyle) {
-    let text = collapse_ws(inline);
-    inline.clear();
+    let text = if style.preformatted {
+        std::mem::take(inline)
+    } else {
+        let text = collapse_ws(inline);
+        inline.clear();
+        text
+    };
     if text.is_empty() {
         return;
     }
@@ -1063,6 +1078,8 @@ fn flush_inline(inline: &mut String, out: &mut Vec<DisplayItem>, style: &BlockSt
         height: 0.0,
         font_size: style.font_size,
         bold: style.bold,
+        italic: style.italic,
+        monospace: style.monospace,
         color: style.color,
         background: style.background,
         border_color: style.border_color,
@@ -1078,6 +1095,7 @@ fn flush_inline(inline: &mut String, out: &mut Vec<DisplayItem>, style: &BlockSt
 struct InlineFlow {
     text: String,
     trailing_space: Option<bool>,
+    ordered_count: Option<usize>,
 }
 
 impl InlineFlow {
@@ -1085,9 +1103,9 @@ impl InlineFlow {
         if self.text.is_empty() {
             return;
         }
-        let gap = self
-            .trailing_space
-            .map(|space| space || self.text.starts_with(char::is_whitespace));
+        let gap = self.trailing_space.map(|space| {
+            !style.preformatted && (space || self.text.starts_with(char::is_whitespace))
+        });
         let trailing = self.text.ends_with(char::is_whitespace);
         let index = out.len();
         flush_inline(&mut self.text, out, style);
@@ -1230,6 +1248,7 @@ fn collect_blocks(
     out: &mut Vec<DisplayItem>,
     blocked: &mut usize,
     inherited_bold: bool,
+    ordinal: Option<usize>,
     ctx: &StyleCtx,
 ) {
     let Ok(node) = handle.read() else {
@@ -1369,7 +1388,13 @@ fn collect_blocks(
             let classes = node.classes().unwrap_or_default();
             let id = node.element_id();
             let style = resolve_block_style(ctx, &tag, &classes, id.as_deref(), inherited_bold);
-            let mut inline = InlineFlow::default();
+            let mut inline = InlineFlow {
+                ordered_count: (tag == "ol").then_some(0),
+                ..InlineFlow::default()
+            };
+            if tag == "li" {
+                inline.text = ordinal.map_or_else(|| "• ".to_owned(), |n| format!("{n}. "));
+            }
 
             for child in node.children() {
                 collect_child(child, &mut inline, out, blocked, &style, ctx);
@@ -1443,14 +1468,35 @@ fn collect_child(
                 inline.flush(out, &link);
                 out[index].href = href;
             } else if INLINE_TAGS.contains(&tag.as_str()) {
+                let mut nested_style = *style;
+                nested_style.bold |= matches!(tag.as_str(), "strong" | "b");
+                nested_style.italic |= matches!(tag.as_str(), "em" | "i");
+                nested_style.monospace |= matches!(tag.as_str(), "code" | "tt" | "kbd" | "samp");
+                let changed = nested_style.bold != style.bold
+                    || nested_style.italic != style.italic
+                    || nested_style.monospace != style.monospace;
+                if changed {
+                    inline.flush(out, style);
+                }
                 for nested in node.children() {
-                    collect_child(nested, inline, out, blocked, style, ctx);
+                    collect_child(nested, inline, out, blocked, &nested_style, ctx);
+                }
+                if changed {
+                    inline.flush(out, &nested_style);
                 }
             } else {
                 inline.flush(out, style);
                 inline.trailing_space = None;
                 drop(node);
-                collect_blocks(child, out, blocked, style.bold, ctx);
+                let ordinal = if tag == "li" {
+                    inline.ordered_count.as_mut().map(|count| {
+                        *count += 1;
+                        *count
+                    })
+                } else {
+                    None
+                };
+                collect_blocks(child, out, blocked, style.bold, ordinal, ctx);
             }
         }
         _ => {}
@@ -1481,7 +1527,13 @@ fn layout_blocks(items: &mut [DisplayItem], content_width: f32) -> (f32, f32) {
             } else {
                 0.0
             };
-            let width = item.text.chars().count().max(1) as f32 * avg_char;
+            let mut width = 0.0_f32;
+            let mut lines = 0.0;
+            for line in item.text.split('\n') {
+                let span = line.chars().count().max(1) as f32 * avg_char;
+                width = width.max(span);
+                lines += (span / text_width).ceil().max(1.0);
+            }
             if x + gap + width > text_width {
                 y += line_height;
                 x = 0.0;
@@ -1492,9 +1544,7 @@ fn layout_blocks(items: &mut [DisplayItem], content_width: f32) -> (f32, f32) {
             item.x = x;
             item.y = y;
             item.width = width.min(text_width);
-            item.height = (width / text_width).ceil().max(1.0) * item.font_size * 1.4
-                + item.font_size * 0.4
-                + inset * 2.0;
+            item.height = lines * item.font_size * 1.4 + item.font_size * 0.4 + inset * 2.0;
             line_height = line_height.max(item.height);
             x += width;
         }

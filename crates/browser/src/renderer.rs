@@ -426,13 +426,21 @@ impl CitadelRenderer {
             let mut paragraph = inline::Paragraph::default();
             for (offset, run) in runs.iter().enumerate() {
                 let color = Color::from_rgb8(run.color[0], run.color[1], run.color[2]);
-                let mut label = text(run.text.clone()).size(run.font_size).style(color);
+                let mut font = if run.monospace {
+                    Font::MONOSPACE
+                } else {
+                    Font::DEFAULT
+                };
                 if run.bold {
-                    label = label.font(Font {
-                        weight: iced::font::Weight::Bold,
-                        ..Font::DEFAULT
-                    });
+                    font.weight = iced::font::Weight::Bold;
                 }
+                if run.italic {
+                    font.style = iced::font::Style::Italic;
+                }
+                let label = text(run.text.clone())
+                    .size(run.font_size)
+                    .style(color)
+                    .font(font);
                 let widget = match (&run.href, self.link_message(index + offset)) {
                     (Some(target), Some(message)) => tooltip(
                         button(label)
