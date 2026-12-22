@@ -13,7 +13,6 @@ use std::time::Instant;
 
 struct SiteResult {
     url: String,
-    tier: &'static str,
     fetch_ok: bool,
     fetch_size: usize,
     parse_ok: bool,
@@ -53,7 +52,7 @@ fn main() {
     for (url, tier) in &sites {
         print!("[{}] {} ... ", tier, url);
         let start = Instant::now();
-        let result = rt.block_on(test_site(url, tier));
+        let result = rt.block_on(test_site(url));
         let duration = start.elapsed().as_millis();
 
         let mut result = result;
@@ -86,10 +85,9 @@ fn main() {
     print_gap_analysis(&results);
 }
 
-async fn test_site(url: &str, tier: &'static str) -> SiteResult {
+async fn test_site(url: &str) -> SiteResult {
     let mut result = SiteResult {
         url: url.to_string(),
-        tier,
         fetch_ok: false,
         fetch_size: 0,
         parse_ok: false,

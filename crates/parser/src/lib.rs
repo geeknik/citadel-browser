@@ -184,8 +184,6 @@ impl std::fmt::Display for Stylesheet {
     }
 }
 
-// parse_html is already re-exported at line 24
-
 /// Parse CSS content into a Citadel stylesheet with Servo integration
 pub fn parse_css(
     content: &str,
@@ -664,20 +662,9 @@ body {
 </html>"#;
 
         let security_context = create_test_security_context();
-        let result = parse_html(html, security_context);
-
-        // For our vertical slice, we just need parsing to succeed without panics
-        match result {
-            Ok(dom) => {
-                // Basic validation that parsing worked
-                println!("Successfully parsed webpage");
-                println!("Title: {}", dom.get_title());
-                println!("Text content: {}", dom.get_text_content());
-            }
-            Err(e) => {
-                panic!("Failed to parse basic webpage: {:?}", e);
-            }
-        }
+        let dom = parse_html(html, security_context).expect("Basic webpage should parse");
+        assert_eq!(dom.get_title(), "Example Domain");
+        assert!(dom.get_text_content().contains("illustrative examples"));
     }
 
     #[test]
@@ -722,13 +709,6 @@ body {
             Ok(dom) => {
                 let title = dom.get_title();
                 let content = dom.get_text_content();
-
-                println!("✅ Successfully parsed complex HTML!");
-                println!("📑 Title: '{}'", title);
-                println!(
-                    "📝 Content preview: '{}'",
-                    content.chars().take(100).collect::<String>()
-                );
 
                 // Verify that we extracted the title correctly
                 assert_eq!(title, "X - Test Page");
