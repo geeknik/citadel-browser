@@ -362,8 +362,7 @@ impl BrowserEngine {
         }
 
         // Parse HTML using citadel-parser
-        // Convert security context from citadel-security to citadel-parser format
-        let parser_security_context = Arc::new(ParserSecurityContext::new(15)); // 15 max nesting depth
+        let parser_security_context = Arc::new(ParserSecurityContext::for_web_page());
 
         let dom = parse_html(html, parser_security_context)
             .map_err(|e| format!("HTML parsing failed: {}", e))?;
@@ -463,8 +462,7 @@ impl BrowserEngine {
         url: &str,
     ) -> Result<(String, String, usize), String> {
         // Parse HTML using citadel-parser
-        // Convert security context from citadel-security to citadel-parser format
-        let parser_security_context = Arc::new(ParserSecurityContext::new(15)); // 15 max nesting depth
+        let parser_security_context = Arc::new(ParserSecurityContext::for_web_page());
         let dom = parse_html(html, parser_security_context)
             .map_err(|e| format!("HTML parsing failed: {}", e))?;
 

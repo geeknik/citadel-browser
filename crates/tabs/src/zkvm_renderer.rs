@@ -387,7 +387,10 @@ pub fn render_in_isolation(request: &RenderRequest) -> RenderedContent {
 type ParsedDom = Result<citadel_parser::Dom, citadel_parser::ParserError>;
 
 fn prepare_page(request: &RenderRequest) -> (ParsedDom, PageStyles) {
-    let dom = parse_for_display(&request.html, Arc::new(ParserSecurityContext::new(15)));
+    let dom = parse_for_display(
+        &request.html,
+        Arc::new(ParserSecurityContext::for_web_page()),
+    );
     let mut styles = PageStyles::default();
     if let Ok(dom) = &dom {
         styles.collect(&dom.root());
@@ -1449,6 +1452,31 @@ mod stylesheet_tests {
             viewport_width: 800.,
             enable_scripts: false,
         }
+    }
+
+    #[test]
+    fn page_depth_limit_preserves_text_and_rejects_partial_pages() {
+        // Implied html and body add two levels. The heading adds one more.
+        let nested = |count| {
+            page(&format!(
+                r#"<link rel="stylesheet" href="page.css"><p>Prefix</p>{}<h1>Article</h1>"#,
+                "<div>".repeat(count)
+            ))
+        };
+        let rendered = render_in_isolation(&nested(37));
+        assert!(rendered
+            .display_list
+            .iter()
+            .any(|item| item.text == "Article"));
+
+        let over = nested(38);
+        let (dom, styles) = prepare_page(&over);
+        assert!(matches!(
+            dom,
+            Err(citadel_parser::ParserError::NestingTooDeep(40))
+        ));
+        assert!(styles.links.is_empty());
+        assert!(render_in_isolation(&over).display_list.is_empty());
     }
 
     #[test]

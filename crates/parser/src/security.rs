@@ -23,6 +23,13 @@ pub struct SecurityContext {
 }
 
 impl SecurityContext {
+    /// HTML policy shared by browser navigation and isolated display.
+    /// Public documentation and repository pages reached 35 element levels
+    /// in compatibility checks. Keep a small margin for recursive layout.
+    pub fn for_web_page() -> Self {
+        Self::new(40)
+    }
+
     /// Create a new security context with default settings
     pub fn new(max_nesting_depth: usize) -> Self {
         let mut allowed_elements = HashSet::new();
