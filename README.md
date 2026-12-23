@@ -37,8 +37,9 @@ The `linux` branch is the active desktop development branch. The [0.3.0-alpha.1 
 ### Unreleased changes on `linux`
 
 - Citadel skips elements marked `hidden` or matched by supported `display: none` rules. Explicit hidden POST fields still participate in supported forms.
-- Links stay in the sentence. Hover over a validated HTTPS link to preview its destination.
+- Paragraphs that mix plain text, styled text and links wrap at word boundaries. Hover over a validated HTTPS link to preview its destination.
 - The renderer supports basic bold, italic and monospace text, numbered lists, bullets and preformatted line breaks. Try the [Reading flow fixture](tests/rendering_flow.html).
+- Nested blocks retain their backgrounds and padding. Lists and block quotes are indented. The [original rendering fixture](test_rendering.html) shows a solid, pixel-width border below the heading.
 
 ### What to expect in the published 0.3.0-alpha.1 build
 
@@ -110,7 +111,7 @@ cargo run --locked -p citadel-parser --example rendering_audit
 
 ## Roadmap
 
-**Next target, 0.3.0-alpha.2.** The [Fedora recheck](docs/RENDERING_AUDIT.md) confirms improvements in both local fixtures. Review wrapping on live pages and remaining layout gaps before tagging a new prerelease.
+**Next candidate, 0.3.0-alpha.2.** The [Fedora recheck](docs/RENDERING_AUDIT.md) covers both local fixtures. The next prerelease is pending cross-platform testing on Linux and macOS and a dependency review.
 
 Later milestones focus on CSS layout, desktop usability and opt-in scripting with live DOM updates. We plan to measure compatibility with Web Platform Tests and Acid3 while keeping HTTPS validation and script isolation intact. Linux and macOS packaging, performance testing and an independent security review precede a stable desktop release. Android follows the desktop work.
 

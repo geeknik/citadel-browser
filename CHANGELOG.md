@@ -7,6 +7,8 @@ The following changes are on the `linux` branch after the [0.3.0-alpha.1 prerele
 - Suppress HTML `hidden` and supported CSS `display: none` subtrees, including hidden link text and images. Preserve explicit hidden POST fields in document order.
 - Keep links inline with surrounding text and punctuation. Preview validated HTTPS destinations on hover instead of appending URLs to page text.
 - Support basic bold, italic and monospace runs, ordered and unordered list markers, and line breaks and indentation in `<pre>` blocks.
+- Preserve backgrounds and padding across nested blocks, indent lists and block quotes, and support `border` and `border-bottom` in the form `2px solid #007acc`.
+- Wrap paragraphs that mix text styles and links at word boundaries.
 
 ## 0.3.0-alpha.1
 

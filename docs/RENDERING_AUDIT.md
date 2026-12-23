@@ -34,6 +34,23 @@ fixtures. The live observations below remain the 21 December sample.
   were absent. List indentation, link underlines and page margins still
   differed from Chromium.
 
+## Nested layout recheck on 22 December 2026
+
+On Fedora 45, Citadel `c8b5e92` painted the original fixture’s blue heading
+rule and a single yellow background enclosing the feature heading and list.
+The background ended before Browser Information. Lists and the block quotation
+were indented. Page margins and link underlines still differed from Chromium.
+
+A separate 240 px body with a padded, bordered paragraph wrapped ordinary
+words around two links. The final link and period moved together to the next
+line. The following paragraph remained outside the box.
+
+In fresh live captures, Hacker News showed six story titles in the first
+640 pixels, with ranks still on separate lines. CNN Lite showed indented
+headlines, but one long link wrapped below its bullet. Multiword links still
+occupy rectangular widgets. A follow-up should let a link use the remaining
+line width without expanding its click target into adjacent text.
+
 ## Regression targets at baseline `6660159`
 
 1. **Hidden content.** Both hidden paragraphs appear in Reading flow. Neither
