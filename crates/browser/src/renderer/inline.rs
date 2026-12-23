@@ -46,23 +46,14 @@ impl Widget<Message, Theme, Renderer> for Paragraph {
         limits: &layout::Limits,
     ) -> layout::Node {
         let width = limits.max().width;
-        let mut nodes = Vec::with_capacity(self.children.len());
-        let (mut x, mut y, mut height) = (0.0, 0.0, 0.0_f32);
-        for ((child, state), gap) in self.children.iter().zip(&mut tree.children).zip(&self.gaps) {
-            let node = child.as_widget().layout(state, renderer, &limits.loose());
-            if x + gap + node.size().width > width {
-                x = 0.0;
-                y += height;
-                height = 0.0;
-            } else {
-                x += gap;
-            }
-            let size = node.size();
-            nodes.push(node.move_to([x, y]));
-            x += size.width;
-            height = height.max(size.height);
-        }
-        layout::Node::with_children(Size::new(width, y + height), nodes)
+        let mut nodes: Vec<_> = self
+            .children
+            .iter()
+            .zip(&mut tree.children)
+            .map(|(child, state)| child.as_widget().layout(state, renderer, &limits.loose()))
+            .collect();
+        let height = position_runs(&mut nodes, &self.gaps, width);
+        layout::Node::with_children(Size::new(width, height), nodes)
     }
 
     fn on_event(
@@ -150,5 +141,62 @@ impl Widget<Message, Theme, Renderer> for Paragraph {
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
         overlay::from_children(&mut self.children, tree, layout, renderer, translation)
+    }
+}
+
+fn position_runs(nodes: &mut [layout::Node], gaps: &[f32], width: f32) -> f32 {
+    let (mut x, mut y, mut height) = (0.0, 0.0, 0.0_f32);
+    let mut start = 0;
+    while start < nodes.len() {
+        // Keep tight joins (notably punctuation after a link) on one line
+        // whenever the group fits. Oversized groups can break between runs.
+        let mut end = start + 1;
+        while end < nodes.len() && gaps[end] == 0.0 {
+            end += 1;
+        }
+        let span: f32 = nodes[start..end].iter().map(|n| n.size().width).sum();
+        if x + gaps[start] + span > width {
+            x = 0.0;
+            y += height;
+            height = 0.0;
+        } else {
+            x += gaps[start];
+        }
+        for node in &mut nodes[start..end] {
+            let size = node.size();
+            if x + size.width > width {
+                x = 0.0;
+                y += height;
+                height = 0.0;
+            }
+            node.move_to_mut([x, y]);
+            x += size.width;
+            height = height.max(size.height);
+        }
+        start = end;
+    }
+    y + height
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn punctuation_moves_with_the_link_and_drops_the_leading_gap() {
+        let mut nodes = [60., 35., 4.].map(|w| layout::Node::new(Size::new(w, 16.0)));
+        let height = position_runs(&mut nodes, &[0., 4., 0.], 100.);
+        assert_eq!(height, 32.);
+        assert_eq!(nodes[1].bounds().x, 0.);
+        assert_eq!(nodes[1].bounds().y, 16.);
+        assert_eq!(nodes[2].bounds().x, 35.);
+        assert_eq!(nodes[2].bounds().y, 16.);
+    }
+
+    #[test]
+    fn oversized_tight_group_breaks_without_overlapping_rows() {
+        let mut nodes = [30., 20., 12.].map(|h| layout::Node::new(Size::new(55., h)));
+        assert_eq!(position_runs(&mut nodes, &[0.; 3], 100.), 62.);
+        assert_eq!(nodes[2].bounds().y, 50.);
     }
 }

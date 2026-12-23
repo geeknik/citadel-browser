@@ -72,11 +72,33 @@ pub enum ControlKind {
 pub const MAX_CONTROLS: usize = 128;
 pub const MAX_VALUE_BYTES: usize = 2048;
 
+/// One enclosing box, recorded on the first visible run, innermost first.
+/// The exclusive end keeps display indices for image slots and controls stable.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlockBox {
+    pub end: usize,
+    pub background: Option<[u8; 3]>,
+    pub border_color: Option<[u8; 3]>,
+    pub border_width: f32,
+    pub bottom_rule: Option<(f32, [u8; 3])>,
+    pub padding: f32,
+    pub indent: f32,
+}
+
+impl BlockBox {
+    pub fn inset(&self) -> f32 {
+        self.padding + self.border_width
+    }
+}
+
 /// A single positioned, styled primitive produced by isolated layout.
 ///
 /// This is the *only* representation of page content that leaves the boundary.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DisplayItem {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boxes: Vec<BlockBox>,
     /// Semantic kind for host styling.
     pub kind: DisplayKind,
     /// Sanitized text, with whitespace preserved in preformatted blocks.
@@ -889,12 +911,7 @@ fn resolve_block_style(
     let c = ctx.sheet.compute_styles(tag, classes, id);
     let px = |l: &LengthValue| length_to_px(l, ctx.vw, ctx.vh);
 
-    if let Some(fs) = c
-        .font_size
-        .as_ref()
-        .and_then(|l| px(l))
-        .filter(|v| *v > 0.0)
-    {
+    if let Some(fs) = c.font_size.as_ref().and_then(&px).filter(|v| *v > 0.0) {
         s.font_size = fs;
     }
     match c.font_weight.as_deref() {
@@ -905,18 +922,28 @@ fn resolve_block_style(
     if let Some(col) = c.color.as_ref().and_then(color_to_rgb) {
         s.color = col;
     }
+    s.bottom_rule = c
+        .border_bottom
+        .as_ref()
+        .and_then(|(width, color)| Some((width.min(64.0), color_to_rgb(color)?)));
     s.background = c.background_color.as_ref().and_then(color_to_rgb);
     s.border_color = c.border_color.as_ref().and_then(color_to_rgb);
-    if let Some(bw) = c.border_width.as_ref().and_then(|l| px(l)) {
-        s.border_width = bw.max(0.0);
+    if let Some(bw) = c.border_width.as_ref().and_then(&px) {
+        s.border_width = bw.clamp(0.0, 64.0);
     }
-    if let Some(p) = c.padding_top.as_ref().and_then(|l| px(l)) {
-        s.padding = p.max(0.0);
+    if let Some(p) = c.padding_top.as_ref().and_then(&px) {
+        s.padding = p.clamp(0.0, 256.0);
     }
-    if let Some(m) = c.margin_top.as_ref().and_then(|l| px(l)) {
+    if let Some(left) = c.padding_left.as_ref().and_then(&px) {
+        s.indent = (left - s.padding).clamp(0.0, 256.0);
+    }
+    if let Some(left) = c.margin_left.as_ref().and_then(&px) {
+        s.indent += left.clamp(0.0, 256.0);
+    }
+    if let Some(m) = c.margin_top.as_ref().and_then(&px) {
         s.margin_top = m.max(0.0);
     }
-    if let Some(m) = c.margin_bottom.as_ref().and_then(|l| px(l)) {
+    if let Some(m) = c.margin_bottom.as_ref().and_then(px) {
         s.margin_bottom = m.max(0.0);
     }
     s
@@ -991,6 +1018,8 @@ fn sanitize_href(raw: Option<String>, blocked: &mut usize) -> Option<String> {
 /// Resolved visual + box style for a block element.
 #[derive(Debug, Clone, Copy)]
 struct BlockStyle {
+    indent: f32,
+    bottom_rule: Option<(f32, [u8; 3])>,
     font_size: f32,
     italic: bool,
     monospace: bool,
@@ -1037,6 +1066,12 @@ fn default_block_style(tag: &str, inherited_bold: bool) -> BlockStyle {
         ),
     };
     BlockStyle {
+        indent: if matches!(tag, "ul" | "ol" | "blockquote") {
+            40.0
+        } else {
+            0.0
+        },
+        bottom_rule: None,
         font_size,
         italic: false,
         monospace: tag == "pre",
@@ -1067,6 +1102,7 @@ fn flush_inline(inline: &mut String, out: &mut Vec<DisplayItem>, style: &BlockSt
         return;
     }
     out.push(DisplayItem {
+        boxes: Vec::new(),
         kind: style.kind,
         text,
         href: None,
@@ -1400,6 +1436,25 @@ fn collect_blocks(
                 collect_child(child, &mut inline, out, blocked, &style, ctx);
             }
             inline.flush(out, &style);
+            // One wrapper per element, even when all text belongs to children.
+            let end = out.len();
+            if end > start
+                && (style.background.is_some()
+                    || style.border_width > 0.0
+                    || style.padding > 0.0
+                    || style.indent > 0.0
+                    || style.bottom_rule.is_some())
+            {
+                out[start].boxes.push(BlockBox {
+                    end,
+                    background: style.background,
+                    border_color: style.border_color,
+                    border_width: style.border_width,
+                    bottom_rule: style.bottom_rule,
+                    padding: style.padding,
+                    indent: style.indent,
+                });
+            }
             if invalid_form.get() {
                 *blocked = blocked.saturating_add(1);
                 out.truncate(start);
@@ -1512,10 +1567,18 @@ fn layout_blocks(items: &mut [DisplayItem], content_width: f32) -> (f32, f32) {
     let mut y = frame;
 
     // Estimate each paragraph once. The host uses actual font metrics to wrap.
+    let mut active: Vec<BlockBox> = Vec::new();
+    let mut end = 0;
     for block in items.chunk_by_mut(|_, next| next.inline_space.is_some()) {
         let first = &block[0];
-        let inset = first.padding + first.border_width;
-        let text_width = (cw - inset * 2.0).max(1.0);
+        end += block.len();
+        for b in first.boxes.iter().rev() {
+            y += b.inset();
+            active.push(*b);
+        }
+        let inset: f32 = active.iter().map(BlockBox::inset).sum();
+        let left = inset + active.iter().map(|b| b.indent).sum::<f32>();
+        let text_width = (cw - left - inset).max(1.0);
         y += first.margin_top;
         let bottom = first.margin_bottom;
         let mut x = 0.0;
@@ -1541,14 +1604,18 @@ fn layout_blocks(items: &mut [DisplayItem], content_width: f32) -> (f32, f32) {
             } else {
                 x += gap;
             }
-            item.x = x;
+            item.x = left + x;
             item.y = y;
             item.width = width.min(text_width);
-            item.height = lines * item.font_size * 1.4 + item.font_size * 0.4 + inset * 2.0;
+            item.height = lines * item.font_size * 1.4 + item.font_size * 0.4;
             line_height = line_height.max(item.height);
             x += width;
         }
         y += line_height + bottom;
+        while let Some(b) = active.last().filter(|b| b.end == end) {
+            y += b.inset() + b.bottom_rule.map_or(0.0, |(width, _)| width);
+            active.pop();
+        }
     }
 
     (cw, y + frame)

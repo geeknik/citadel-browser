@@ -105,7 +105,7 @@ struct BlockBoxStyle {
 }
 
 impl BlockBoxStyle {
-    fn from_item(item: &citadel_tabs::DisplayItem) -> Self {
+    fn from_box(item: &citadel_tabs::zkvm_renderer::BlockBox) -> Self {
         let rgb = |c: [u8; 3]| Color::from_rgb8(c[0], c[1], c[2]);
         Self {
             background: item.background.map(rgb),
@@ -400,6 +400,9 @@ impl CitadelRenderer {
         use iced::widget::tooltip;
         let mut col = Column::new().spacing(0).padding(16).width(Length::Fill);
 
+        let mut parents = Vec::new();
+        // Bound additional widgets even for very long pages of short words.
+        let mut word_budget = 2048;
         let mut start = 0;
         for runs in content
             .display_list
@@ -408,6 +411,12 @@ impl CitadelRenderer {
             let index = start;
             start += runs.len();
             let item = &runs[0];
+            for b in item.boxes.iter().rev() {
+                if b.end >= start && b.end <= content.display_list.len() && parents.len() < 40 {
+                    parents.push((col, b));
+                    col = Column::new().width(Length::Fill);
+                }
+            }
             // CSS top margin (transparent gap above the box).
             if item.margin_top > 0.0 {
                 col = col.push(Space::with_height(Length::Fixed(item.margin_top)));
@@ -417,68 +426,98 @@ impl CitadelRenderer {
                 col = col.push(
                     iced::widget::image(handle.clone()).content_fit(iced::ContentFit::ScaleDown),
                 );
-                continue;
-            }
-            if let Some(control) = item.control.as_deref() {
+            } else if let Some(control) = item.control.as_deref() {
                 col = col.push(self.control_widget(index, control, &item.text));
-                continue;
-            }
-            let mut paragraph = inline::Paragraph::default();
-            for (offset, run) in runs.iter().enumerate() {
-                let color = Color::from_rgb8(run.color[0], run.color[1], run.color[2]);
-                let mut font = if run.monospace {
-                    Font::MONOSPACE
-                } else {
-                    Font::DEFAULT
-                };
-                if run.bold {
-                    font.weight = iced::font::Weight::Bold;
-                }
-                if run.italic {
-                    font.style = iced::font::Style::Italic;
-                }
-                let label = text(run.text.clone())
-                    .size(run.font_size)
-                    .style(color)
-                    .font(font);
-                let widget = match (&run.href, self.link_message(index + offset)) {
-                    (Some(target), Some(message)) => tooltip(
-                        button(label)
-                            .padding(0)
-                            .style(theme::Button::Text)
-                            .on_press(message),
-                        text(target.clone()).size(14),
-                        tooltip::Position::Bottom,
-                    )
-                    .style(theme::Container::Box)
-                    .snap_within_viewport(true)
-                    .into(),
-                    _ => label.into(),
-                };
-                let gap = if run.inline_space == Some(true) {
-                    run.font_size * 0.25
-                } else {
-                    0.0
-                };
-                paragraph.push(widget, gap);
-            }
-            let widget = paragraph.element();
-
-            // Wrap in a box with CSS background / border / padding when present.
-            let has_box =
-                item.background.is_some() || item.border_width > 0.0 || item.padding > 0.0;
-            let block: Element<Message> = if has_box {
-                container(widget)
-                    .width(Length::Fill)
-                    .padding(item.padding.max(0.0) as u16)
-                    .style(theme::Container::Custom(Box::new(
-                        BlockBoxStyle::from_item(item),
-                    )))
-                    .into()
             } else {
-                container(widget).width(Length::Fill).into()
-            };
-            col = col.push(block);
+                let mut paragraph = inline::Paragraph::default();
+                for (offset, run) in runs.iter().enumerate() {
+                    let color = Color::from_rgb8(run.color[0], run.color[1], run.color[2]);
+                    let mut font = if run.monospace {
+                        Font::MONOSPACE
+                    } else {
+                        Font::DEFAULT
+                    };
+                    if run.bold {
+                        font.weight = iced::font::Weight::Bold;
+                    }
+                    if run.italic {
+                        font.style = iced::font::Style::Italic;
+                    }
+                    let gap = if run.inline_space == Some(true) {
+                        run.font_size * 0.25
+                    } else {
+                        0.0
+                    };
+                    // Keep link hit areas and preformatted content intact. Plain
+                    // fragments can wrap at spaces on either side of a styled run.
+                    if runs.len() > 1 && run.href.is_none() && !run.monospace && word_budget > 0 {
+                        for (i, word) in run.text.splitn(word_budget + 1, ' ').enumerate() {
+                            let space = if i == 0 {
+                                gap
+                            } else {
+                                word_budget -= 1;
+                                run.font_size * 0.25
+                            };
+                            let word = text(word.to_owned())
+                                .size(run.font_size)
+                                .style(color)
+                                .font(font);
+                            paragraph.push(word.into(), space);
+                        }
+                        continue;
+                    }
+                    let label = text(run.text.clone())
+                        .size(run.font_size)
+                        .style(color)
+                        .font(font);
+                    let widget = match (&run.href, self.link_message(index + offset)) {
+                        (Some(target), Some(message)) => tooltip(
+                            button(label)
+                                .padding(0)
+                                .style(theme::Button::Text)
+                                .on_press(message),
+                            text(target.clone()).size(14),
+                            tooltip::Position::Bottom,
+                        )
+                        .style(theme::Container::Box)
+                        .snap_within_viewport(true)
+                        .into(),
+                        _ => label.into(),
+                    };
+                    paragraph.push(widget, gap);
+                }
+                col = col.push(paragraph.element());
+            }
+            // Close inner boxes first, including boxes ending on a control or image.
+            while parents.last().is_some_and(|(_, b)| b.end <= start) {
+                let Some((parent, b)) = parents.pop() else {
+                    break;
+                };
+                let inset = b.inset();
+                let decorated = container(col)
+                    .width(Length::Fill)
+                    .padding(Padding {
+                        left: inset + b.indent,
+                        right: inset,
+                        top: inset,
+                        bottom: inset,
+                    })
+                    .style(theme::Container::Custom(Box::new(BlockBoxStyle::from_box(
+                        b,
+                    ))));
+                col = parent.push(decorated);
+                if let Some((width, [r, g, blue])) = b.bottom_rule {
+                    col = col.push(
+                        container(Space::with_height(width))
+                            .width(Length::Fill)
+                            .style(theme::Container::Custom(Box::new(BlockBoxStyle {
+                                background: Some(Color::from_rgb8(r, g, blue)),
+                                border_color: None,
+                                border_width: 0.0,
+                            }))),
+                    );
+                }
+            }
         }
 
         // Center the content column at the CSS-derived content width (e.g. body

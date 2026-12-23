@@ -150,6 +150,7 @@ pub struct ComputedStyle {
     pub border_width: Option<LengthValue>,
     pub border_color: Option<ColorValue>,
     pub border_radius: Option<LengthValue>,
+    pub border_bottom: Option<(f32, ColorValue)>,
     pub opacity: Option<f32>,
 
     // Layout properties
@@ -283,6 +284,7 @@ impl Default for ComputedStyle {
             border_width: None,
             border_color: None,
             border_radius: None,
+            border_bottom: None,
             opacity: None,
 
             // Layout properties
@@ -584,15 +586,10 @@ impl CitadelCssParser {
                     // find properties in many valid CSS blocks.
                     let declarations = parser
                         .parse_nested_block(|block_parser| {
-                            // Collect all tokens as a CSS string
+                            // Keep separators in shorthand values such as "2px solid blue".
                             let mut decl_text = String::new();
-                            while !block_parser.is_exhausted() {
-                                match block_parser.next() {
-                                    Ok(token) => {
-                                        decl_text.push_str(&token.to_css_string());
-                                    }
-                                    Err(_) => break,
-                                }
+                            while let Ok(token) = block_parser.next_including_whitespace() {
+                                decl_text.push_str(&token.to_css_string());
                             }
                             Ok(self
                                 .parse_declarations_simple(&decl_text)
@@ -932,6 +929,17 @@ impl CitadelStylesheet {
             "font-weight" => {
                 computed.font_weight = Some(declaration.value.clone());
             }
+            "border" | "border-bottom" => {
+                if let Some((width, color)) = self.parse_solid_border(&declaration.value) {
+                    if declaration.property == "border" {
+                        computed.border_width = Some(LengthValue::Px(width));
+                        computed.border_color = Some(color);
+                        computed.border_bottom = None;
+                    } else {
+                        computed.border_bottom = Some((width, color));
+                    }
+                }
+            }
             "border-width" => {
                 computed.border_width = self.parse_length_value(&declaration.value);
             }
@@ -1202,6 +1210,19 @@ impl CitadelStylesheet {
 
             _ => {}
         }
+    }
+
+    /// Supported shorthand: <px> solid <color>, without extra tokens.
+    fn parse_solid_border(&self, value: &str) -> Option<(f32, ColorValue)> {
+        let mut parts = value.split_ascii_whitespace();
+        let LengthValue::Px(width) = self.parse_length_value(parts.next()?)? else {
+            return None;
+        };
+        if width < 0.0 || !parts.next()?.eq_ignore_ascii_case("solid") {
+            return None;
+        }
+        let color = self.parse_color_value(parts.next()?)?;
+        parts.next().is_none().then_some((width, color))
     }
 
     /// Parse a CSS color value into ColorValue enum
